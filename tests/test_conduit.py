@@ -128,6 +128,9 @@ class ConduitTests(unittest.TestCase):
             "prior_debt": 4, "extra": 0.5714, "reason": None,
         })
         self.assertEqual(data["details"]["deep"], 1)
+        stages = data["stage_comparison"]
+        self.assertEqual(stages["status"], "insufficient_history")
+        self.assertEqual((stages["deep"]["share_pct"], stages["rem"]["share_pct"]), (13.3333, 20))
         self.assertEqual(data["timing_consistency_14d"]["night_end"], {"median_change": None, "pair_n": 0})
         self.assertEqual(data["shortfall_7d"]["value"], 5.5)
         debt = data["sleep_debt_7d"]
@@ -137,6 +140,17 @@ class ConduitTests(unittest.TestCase):
             "base_target": {"value": 8, "unit": "h", "source": "profile", "estimated": False},
             "extra": 0.5, "value": 8.5, "reason": None,
         })
+
+        ctx.calls.clear()
+        nights[0]["unspecified"] = 2
+        partial = self.apply(ctx, "sleep")["data"]
+        self.assert_actions(ctx, "overview", "sleep", "overview")
+        self.assertEqual(partial["details"], data["details"])
+        self.assertEqual(partial["score"], data["score"])
+        stages = partial["stage_comparison"]
+        self.assertEqual(stages["status"], "incomplete_stages")
+        self.assertIsNone(stages["deep"]["share_pct"])
+        self.assertIsNone(stages["rem"]["share_pct"])
 
     def test_recovery_uses_explicit_device_and_one_daily_read_plus_sleep(self):
         ctx = Conduit(device("heart", "sleep"), device("heart", id="another-device"))

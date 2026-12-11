@@ -1,4 +1,4 @@
-# Methods and limitations · algorithm 0.6.0
+# Methods and limitations · algorithm 0.7.0
 
 These are descriptive estimates for adults. All weights, stability floors, fallback values, windows and coverage thresholds below are engineering decisions. The references support the choice of signals or describe their limitations. They do not validate this score scale. No diagnostic thresholds, population percentiles, medication guidance or training prescriptions are implied.
 
@@ -51,6 +51,19 @@ Let A be reported hours asleep. Use the request’s `target_hours` first, then t
 [Apple sleep categories](https://developer.apple.com/documentation/healthkit/hkcategoryvaluesleepanalysis) overlap with time in bed. Total asleep already includes any staged and unspecified sleep. Stage duration and wake time are descriptive. Missing in-bed time is common, and observed wake time alone can omit latency and terminal waking. No interruption counts, deep/REM targets or extra restorative credits are inferred. [Consumer tracker agreement with polysomnography varies by stage](https://pubmed.ncbi.nlm.nih.gov/33378539/).
 
 Only nights ending by the cutoff are eligible. Supplied intervals must be positive and no longer than 24 elapsed hours. An asleep duration exceeding that interval by more than 0.05 hours invalidates the night. The same rounding tolerance applies to the sum of stages plus unspecified sleep relative to total sleep. An inconsistent breakdown is suppressed independently of a credible total. Untracked stages stay unknown. Partial coverage can span several nights, so check the requested night's details as well as the window flags.
+
+### Deep and REM comparisons
+
+Version 0.7.0 adds `stage_comparison` to sleep results. `details` retains the available stage totals in hours. The comparison uses the requested wake date D and the preceding 28 local dates D−28 through D−1. It reuses the same connector summary. A window-level warning can refer to an earlier night even when D has complete staging.
+
+1. Require positive reported sleep and explicit, nonnegative deep, REM and core durations. Their sum must be positive, at most 24 hours, and within 0.05 hours of reported sleep to allow for rounding. Exclude nights with any reported unspecified sleep. An explicit zero on an otherwise complete night counts as a reported zero. A missing stage stays unknown.
+2. Compute each nightly share as 100 × stage duration / (deep + REM + core). Using the sum of classified stages keeps the composition consistent when reported totals are rounded separately. Give each usable night equal weight.
+3. With at least 14 usable prior nights, return the median duration in hours and the 25th, 50th and 75th percentiles of that stage's nightly shares. Use inclusive linear interpolation at index p × (n − 1) in sorted observations. Calculate `delta_pp` as the current share minus the prior median share. The duration and share medians are independent. The coverage rule follows the plugin's baseline convention.
+4. With fewer observations, keep valid current shares and return null for unavailable baseline estimates. With incomplete current staging, return null for the current shares and differences. A device, app or algorithm change can shift these estimates. The summaries cannot guarantee that every observation came from the same source.
+
+`status` is `ok` when both the current composition and enough prior nights are available. `insufficient_history` means the current shares are available without a baseline. `incomplete_stages` means there are stage observations but no usable composition. `unavailable` means the current sleep total or the stage breakdown is absent. Check `prior_n` independently of the current night. Confidence describes the comparison and remains limited even with a full history.
+
+**Why the score weight is zero.** Stage minutes already contribute to total duration. A second duration penalty could count short sleep twice, while a stage's percentage can rise simply because another stage got shorter. In a [single-night validation study of three wearables, Table 5](https://pmc.ncbi.nlm.nih.gov/articles/PMC11511193/#sensors-24-06532-t005), agreement with polysomnography was weaker for individual deep and REM totals than for total sleep time. A [sleep quality consensus panel](https://pubmed.ncbi.nlm.nih.gov/28346153/) also found less agreement on sleep architecture as a quality indicator than on sleep continuity. Personal quartiles describe recorded variation. They provide no clinical thresholds or validated score weights. Adding or removing stage estimates alone leaves sleep and recovery scores unchanged.
 
 ### Interpreting the duration adjustment
 

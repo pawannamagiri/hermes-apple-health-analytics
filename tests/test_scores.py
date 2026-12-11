@@ -229,6 +229,7 @@ class DailyScoresTests(unittest.TestCase):
         earliest = daily("sleep", {date.min: {"sleep": 8.0}}, date.min)
         self.assertEqual(earliest["sleep_debt_7d"]["missing_n"], 6)
         self.assertIsNone(earliest["sleep_debt_7d"]["value"])
+        self.assertEqual(earliest["stage_comparison"]["prior_n"], 0)
 
         rows = {date.max - timedelta(days=offset): {"sleep": 7.0} for offset in range(7)}
         latest = daily("sleep", rows, date.max)
@@ -257,6 +258,100 @@ class DailyScoresTests(unittest.TestCase):
             "night_start": {"median_change": 30, "pair_n": 5},
             "night_end": {"median_change": None, "pair_n": 4},
         })
+
+    def test_sleep_stage_comparison_requires_complete_staged_totals(self):
+        complete = {"sleep": 8, "deep": 2, "core": 4, "rem": 2}
+        for row, status, share in (
+            ({**complete, "sleep": 8.05}, "insufficient_history", 25.0),
+            ({**complete, "sleep": 7.95}, "insufficient_history", 25.0),
+            ({**complete, "deep": 0, "core": 6, "unspecified": 0}, "insufficient_history", 0.0),
+            ({**complete, "sleep": 24, "core": 20}, "insufficient_history", 8.3333),
+            ({**complete, "sleep": 8.05001}, "incomplete_stages", None),
+            ({**complete, "sleep": 7.94999}, "incomplete_stages", None),
+            ({**complete, "sleep": 24, "core": 20.01}, "incomplete_stages", None),
+            ({"sleep": 0.05, "deep": 0, "core": 0, "rem": 0}, "incomplete_stages", None),
+            ({"sleep": 8, "deep": 2, "core": 6}, "incomplete_stages", None),
+            ({**complete, "rem": -1}, "incomplete_stages", None),
+            ({**complete, "rem": float("inf")}, "incomplete_stages", None),
+            ({**complete, "rem": "2"}, "incomplete_stages", None),
+            ({**complete, "unspecified": 0.001}, "incomplete_stages", None),
+            ({**complete, "unspecified": -1}, "incomplete_stages", None),
+            ({**complete, "unspecified": float("nan")}, "incomplete_stages", None),
+            ({**complete, "unspecified": None}, "incomplete_stages", None),
+            ({**complete, "sleep": 24.01}, "unavailable", None),
+            ({**complete, "sleep": 0}, "unavailable", None),
+            ({"deep": 2, "core": 4, "rem": 2}, "unavailable", None),
+            ({"sleep": 8}, "unavailable", None),
+        ):
+            with self.subTest(row=row):
+                comparison = daily("sleep", {DAY: row, ago(1): row}, DAY)["stage_comparison"]
+                self.assertEqual(comparison["status"], status)
+                self.assertEqual(comparison["confidence"], "unavailable")
+                self.assertEqual(comparison["prior_n"], int(share is not None))
+                self.assertEqual(comparison["deep"]["share_pct"], share)
+                self.assertEqual(comparison["rem"]["share_pct"] is None, share is None)
+                for stage in ("deep", "rem"):
+                    for key in ("median_pct", "q1_pct", "q3_pct", "median_hours", "delta_pp"):
+                        self.assertIsNone(comparison[stage][key])
+
+    def test_sleep_stage_comparison_uses_inclusive_quartiles_of_prior_nightly_shares(self):
+        current = {"sleep": 8, "deep": 2, "rem": 4, "core": 2}
+        prior = (
+            [{"sleep": 4, "deep": 0, "rem": 1, "core": 3}] * 4
+            + [{"sleep": 8, "deep": 1, "rem": 2, "core": 5}] * 3
+            + [{"sleep": 16, "deep": 4, "rem": 6, "core": 6}] * 3
+            + [{"sleep": 20, "deep": 10, "rem": 0, "core": 10}] * 4
+        )
+        rows = {ago(offset): night for offset, night in enumerate(prior[:-1], 1)}
+        rows.update({DAY: current, ago(-1): current, ago(29): current})
+        sparse = daily("sleep", rows, DAY)["stage_comparison"]
+        self.assertEqual(sparse["prior_n"], 13)
+        self.assertEqual(sparse["status"], "insufficient_history")
+        self.assertEqual(sparse["deep"]["share_pct"], 25.0)
+        self.assertIsNone(sparse["deep"]["median_pct"])
+
+        rows[ago(28)] = prior[-1]
+        result = daily("sleep", rows, DAY)
+        self.assertEqual(result["details"]["deep"], 2)
+        self.assertEqual(result["stage_comparison"], {
+            "score_weight": 0, "method": "share_of_staged_sleep",
+            "prior_window_days": 28, "prior_n": 14, "minimum_n": 14,
+            "status": "ok", "confidence": "limited",
+            "deep": {
+                "share_pct": 25.0, "median_pct": 18.75, "q1_pct": 3.125,
+                "q3_pct": 43.75, "delta_pp": 6.25, "median_hours": 2.5,
+            },
+            "rem": {
+                "share_pct": 50.0, "median_pct": 25.0, "q1_pct": 6.25,
+                "q3_pct": 25.0, "delta_pp": 25.0, "median_hours": 1.0,
+            },
+        })
+
+        del rows[DAY]
+        unavailable = daily("sleep", rows, DAY)["stage_comparison"]
+        self.assertEqual(unavailable["status"], "unavailable")
+        self.assertEqual(unavailable["confidence"], "unavailable")
+        self.assertEqual(unavailable["prior_n"], 14)
+        self.assertEqual(unavailable["deep"], {
+            "share_pct": None, "delta_pp": None,
+            "median_pct": 18.75, "q1_pct": 3.125, "q3_pct": 43.75, "median_hours": 2.5,
+        })
+
+    def test_sleep_stage_comparison_does_not_affect_sleep_or_recovery_scores(self):
+        rows = {
+            ago(offset): {"sleep": 6, "in_bed": 8, "resting_heart_rate": 60}
+            for offset in range(15)
+        }
+        original_sleep = daily("sleep", rows, DAY)
+        original_recovery = daily("recovery", rows, DAY)
+        for row in rows.values():
+            row.update(deep=1, core=3, rem=2)
+
+        sleep = daily("sleep", rows, DAY)
+        self.assertEqual(sleep["stage_comparison"]["status"], "ok")
+        for key in ("score", "components", "target", "scoring_target", "sleep_debt_7d", "next_night"):
+            self.assertEqual(sleep[key], original_sleep[key])
+        self.assertEqual(daily("recovery", rows, DAY), original_recovery)
 
     def test_recovery_equal_signal_weights_inverse_rhr_and_log_hrv_floors(self):
         rows = {

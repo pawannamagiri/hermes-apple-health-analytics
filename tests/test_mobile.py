@@ -237,9 +237,13 @@ class MobileTests(unittest.TestCase):
         first, second = (Connector(device(["sleep"])) for _ in range(2))
         first.settings["sleep_goal_hours"] = 7.5
         second.access["profile"] = "another-private-profile"
-        payload = {"sleep": {"nights": [{"end": "2026-03-09T07:00:00Z", "asleep_hours": 6}]}}
-        for ctx in (first, second):
-            ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
+        night = {
+            "end": "2026-03-09T07:00:00Z", "asleep_hours": 6,
+            "deep_hours": 1.5, "core_hours": 3.3, "rem_hours": 1.2,
+        }
+        for ctx, unspecified in ((first, 0), (second, 0.02)):
+            payload = {"sleep": {"nights": [{**night, "unspecified_hours": unspecified}]}}
+            ctx.change_receipt = lambda receipt, payload=payload: receipt["result"].update(data=payload)
 
         cases = (
             (first, {}, 7.5, "profile", 80, 1.5, "2026-02-08", "2026-02-09"),
@@ -261,6 +265,10 @@ class MobileTests(unittest.TestCase):
                     }),
                 ])
                 data = result["data"]
+                stages = data["stage_comparison"]
+                expected = ("incomplete_stages", None, None) if ctx is second else ("insufficient_history", 25, 20)
+                self.assertEqual((stages["status"], stages["deep"]["share_pct"], stages["rem"]["share_pct"]), expected)
+                self.assertEqual(stages["score_weight"], 0)
                 self.assertEqual(data["target"], {
                     "value": target, "source": source, "unit": "h", "estimated": source == "adult_default",
                 })
@@ -490,7 +498,7 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.6.0")
+        self.assertEqual(opted_in["algorithm_version"], "0.7.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])

@@ -13,6 +13,8 @@ Sleep timing consistency uses the median shortest clock change, in minutes,
 for night starts and ends across adjacent calendar nights in the last 14
 nights, including the requested night. Each estimate needs five valid pairs
 and has no effect on the sleep score.
+Deep and REM shares compare complete nights to the preceding 28 nights.
+Each valid night contributes one share per stage, with no scoring weight.
 
 Recovery averages eligible log-HRV and inverse RHR scores equally. Each score
 is 50 + 50*tanh(z/2), where z is the oriented deviation from the prior median
@@ -28,8 +30,10 @@ day in the 7-day window.
 """
 
 from datetime import date, timedelta
-from math import fsum, isfinite, log, tanh
+from math import fsum, inf, isfinite, log, tanh
 from statistics import mean, median, quantiles
+
+from .normalize import _SLEEP_STAGE_TOTAL_TOLERANCE
 
 
 Rows = dict[date, dict[str, float]]
@@ -37,6 +41,7 @@ PRIOR_DAYS = 28
 MIN_PRIOR = 14
 DEBT_NIGHTS = 7
 SLEEP_TARGET_LIMIT_TOLERANCE = 1e-12
+SLEEP_STAGES = ("deep", "rem", "core")
 HIGHER_MEANS = {
     "sleep": "greater sleep adequacy",
     "recovery": "more favorable recovery signals relative to personal history",
@@ -254,6 +259,68 @@ def _timing_consistency(rows, day):
     return result
 
 
+def _stage_hours(row, stage):
+    value = row.get(stage)
+    return value if type(value) in (int, float) and 0 <= value < inf else None
+
+
+def _staged_sleep(row, hours):
+    if hours is None or ("unspecified" in row and _stage_hours(row, "unspecified") != 0):
+        return None
+    stages = {stage: _stage_hours(row, stage) for stage in SLEEP_STAGES}
+    if any(value is None or value > 24 for value in stages.values()):
+        return None
+    total = fsum(stages.values())
+    if not 0 < total <= 24 or abs(total - hours) > _SLEEP_STAGE_TOTAL_TOLERANCE:
+        return None
+    return stages, total
+
+
+def _stage_comparison(rows, day, row, hours):
+    current = _staged_sleep(row, hours)
+    prior = []
+    for offset in range(1, min(PRIOR_DAYS + 1, day.toordinal())):
+        night = rows.get(day - timedelta(days=offset), {})
+        staged = _staged_sleep(night, _value(night, "sleep"))
+        if staged is not None:
+            prior.append(staged)
+
+    enough_history = len(prior) >= MIN_PRIOR
+    if current is not None:
+        status = "ok" if enough_history else "insufficient_history"
+    elif hours is not None and any(stage in row for stage in SLEEP_STAGES):
+        status = "incomplete_stages"
+    else:
+        status = "unavailable"
+
+    result = {
+        "score_weight": 0,
+        "method": "share_of_staged_sleep",
+        "prior_window_days": PRIOR_DAYS,
+        "prior_n": len(prior),
+        "minimum_n": MIN_PRIOR,
+        "status": status,
+        "confidence": "limited" if status == "ok" else "unavailable",
+    }
+    for stage in ("deep", "rem"):
+        comparison = result[stage] = dict.fromkeys(
+            ("share_pct", "median_pct", "q1_pct", "q3_pct", "median_hours", "delta_pp")
+        )
+        if current is not None:
+            stages, total = current
+            comparison["share_pct"] = 100 * (stages[stage] / total)
+        if enough_history:
+            shares = [100 * (stages[stage] / total) for stages, total in prior]
+            q1, center, q3 = quantiles(shares, n=4, method="inclusive")
+            comparison.update(
+                median_pct=center, q1_pct=q1, q3_pct=q3,
+                median_hours=median(stages[stage] for stages, _ in prior),
+            )
+            if current is not None:
+                comparison["delta_pp"] = comparison["share_pct"] - center
+    return result
+
+
 def _sleep(rows, day, explicit):
     result = _sleep_snapshot(rows, day, explicit)
     gaps = _sleep_gaps(rows, day, explicit, start=0)
@@ -261,12 +328,14 @@ def _sleep(rows, day, explicit):
     complete = debt is not None
 
     row = rows.get(day, {})
-    details = {key: _value(row, key) for key in ("in_bed", "awake", "deep", "rem", "core")}
+    details = {key: _value(row, key) for key in ("in_bed", "awake")}
+    details.update({stage: _stage_hours(row, stage) for stage in SLEEP_STAGES})
     missing = [key for key, data in result["components"].items() if data["missing"]]
     missing.extend(key for key, value in details.items() if value is None)
     return {
         **result,
         "details": {"unit": "h", **details},
+        "stage_comparison": _stage_comparison(rows, day, row, result["components"]["sleep"]["value"]),
         "timing_consistency_14d": _timing_consistency(rows, day),
         "shortfall_7d": {
             "value": sum(max(gap, 0.0) for gap in gaps) if gaps else None,

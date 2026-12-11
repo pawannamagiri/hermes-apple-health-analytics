@@ -29,6 +29,8 @@ _SLEEP_STAGE_FIELDS = {
     "unspecified": "unspecified_hours",
 }
 _SLEEP_ROUNDING_HOURS = 0.05
+_SLEEP_FLOAT_TOLERANCE = 1e-12
+_SLEEP_STAGE_TOTAL_TOLERANCE = _SLEEP_ROUNDING_HOURS + _SLEEP_FLOAT_TOLERANCE
 _ACTIVITIES = frozenset({
     "badminton", "basketball", "boxing", "climbing", "cooldown", "core_training",
     "cross_training", "cycling", "dance", "elliptical", "flexibility",
@@ -194,14 +196,21 @@ def _sleep_stages(night: dict, asleep: float | None, has_stages: object, flags: 
 
     unspecified = durations.pop("unspecified", 0.0)
     staged = sum(durations.values())
-    if asleep is not None and staged + unspecified > asleep + _SLEEP_ROUNDING_HOURS:
+    combined = staged + unspecified
+    if combined > 24 + _SLEEP_FLOAT_TOLERANCE or (
+        asleep is not None and combined - asleep > _SLEEP_STAGE_TOTAL_TOLERANCE
+    ):
         flags.add("sleep_stages_inconsistent")
         return {}
     if not staged or (asleep is not None and unspecified >= asleep):
         flags.add("sleep_stages_unavailable")
         return {}
-    if len(durations) < 3 or unspecified > 0 or asleep is None or staged + _SLEEP_ROUNDING_HOURS < asleep:
+    if (
+        len(durations) < 3 or unspecified > 0 or asleep is None
+        or asleep - staged > _SLEEP_STAGE_TOTAL_TOLERANCE
+    ):
         flags.add("sleep_stages_partial")
+        durations["unspecified"] = unspecified
         return {name: hours for name, hours in durations.items() if hours > 0}
     return durations
 

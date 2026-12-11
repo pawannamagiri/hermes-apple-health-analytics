@@ -48,7 +48,7 @@ Conduit requires a main conversation with a session ID. The plugin refuses deleg
 
 | Kind | Read categories | Result |
 |---|---|---|
-| `sleep` | Sleep | Sleep score, target, available stages, timing consistency, seven-night shortfall and net debt, and a next-night scenario |
+| `sleep` | Sleep | Sleep score, target, deep and REM comparisons, timing consistency, seven-night shortfall and net debt, and a next-night scenario |
 | `recovery` | Resting heart rate, HRV, sleep | Relative autonomic score, signal weights, baselines, differences and sleep context |
 | `strain` | Exercise minutes, active energy. A request using `max_hr_bpm` or `use_profile_peak: true` also reads workouts and resting heart rate | Personal activity-volume rank, optional cardiovascular load by workout and a 7 vs 21 day comparison |
 | `workouts` | Workouts | Sessions starting that day, duration, mean/peak HR and effort × minutes when available |
@@ -86,6 +86,14 @@ Omit `target_hours` to use the saved goal. The returned `target` identifies its 
 Starting with version 0.6.0, the duration component compares time asleep with `scoring_target.value`. The tool adds one seventh of the **previous** seven nights’ net deficit to the base goal, up to a total of 12 hours. If any of those nights is missing, it uses the base goal alone and returns `incomplete_window`. Check `scoring_target.prior_n`, `prior_debt` and `extra` for the coverage, prior deficit and applied adjustment.
 
 For example, a base goal of 8 hours and a previous deficit of 3½ hours give a scoring target of 8½ hours. Sleeping 7 hours yields a duration component of 82.35. With 90% efficiency the combined score is 83.5. This is a heuristic for tracking sleep against a goal. A change in algorithm version or history coverage can change the score even for identical sleep durations.
+
+### Compare deep and REM sleep
+
+Ask “How did my deep and REM sleep compare with my usual nights?” The same `sleep` request returns recorded durations in `details` and personal comparisons in `stage_comparison`. No additional permissions or requests are needed.
+
+For each stage, compare its share of the night's classified sleep with the median and middle 50% of your usable nights over the previous 28 days. `delta_pp` is the difference in percentage points. For example, a share of 15% against a median of 18% gives −3 percentage points. The comparison requires at least 14 earlier nights with complete staging. A partial night can still show recorded minutes even when its share is unavailable.
+
+Stage estimates have zero score weight. The [methods and evidence](docs/METHODS.md#deep-and-rem-comparisons) explain why a difference from your own history cannot establish poor sleep quality.
 
 ### Check sleep debt
 
@@ -131,7 +139,7 @@ Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart
 
 ## Read the contract
 
-Schema version 1 and algorithm version 0.6.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 0.7.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
 
 - `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
 - `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.

@@ -119,7 +119,8 @@ class NormalizeTests(unittest.TestCase):
                 rows, _, flags = normalize(payload, ["sleep"], FIRST, DAY, DEVICE_ZONE)
                 self.assertEqual(rows, {DAY: {
                     "sleep": 6.5, "in_bed": 7.5, "awake": 0.0, "deep": 1.0,
-                    "core": 4.0, "rem": 1.25, "night_start_min": 1_350.5, "night_end_min": 480.75,
+                    "core": 4.0, "rem": 1.25, "unspecified": 0.25,
+                    "night_start_min": 1_350.5, "night_end_min": 480.75,
                 }})
                 self.assertEqual(flags, ["sleep_stages_partial"])
 
@@ -165,15 +166,28 @@ class NormalizeTests(unittest.TestCase):
             (True, {"unspecified_hours": 0.051}, {}, ["sleep_stages_inconsistent"]),
             (True, {"rem_hours": 25}, {}, ["invalid_sleep_value", "sleep_stages_inconsistent"]),
             (True, {"rem_hours": None}, {"core": 5.0}, ["sleep_stages_partial"]),
-            (True, {"rem_hours": 0.5, "unspecified_hours": 0.5}, {"core": 5.0, "rem": 0.5}, ["sleep_stages_partial"]),
+            (True, {"rem_hours": 0.5, "unspecified_hours": 0.5},
+             {"core": 5.0, "rem": 0.5, "unspecified": 0.5}, ["sleep_stages_partial"]),
+            (True, {"deep_hours": 1, "core_hours": 3, "rem_hours": 1.98, "unspecified_hours": 0.02},
+             {"deep": 1.0, "core": 3.0, "rem": 1.98, "unspecified": 0.02}, ["sleep_stages_partial"]),
             (True, {"rem_hours": 0.5}, {"core": 5.0, "rem": 0.5}, ["sleep_stages_partial"]),
             (True, {"rem_hours": 1.05}, {"deep": 0.0, "core": 5.0, "rem": 1.05}, []),
+            (True, {"deep_hours": 1, "core_hours": 3.94, "rem_hours": 1.01},
+             {"deep": 1.0, "core": 3.94, "rem": 1.01}, []),
+            (True, {"deep_hours": 1, "core_hours": 4.03, "rem_hours": 1.02},
+             {"deep": 1.0, "core": 4.03, "rem": 1.02}, []),
         ):
             with self.subTest(has_stages=has_stages, changes=changes):
                 payload = summary(sleep={"has_stages": has_stages, "nights": [{**base, **changes}]})
                 rows, _, flags = normalize(payload, ["sleep"], FIRST, DAY, DEVICE_ZONE)
                 self.assertEqual(rows, {DAY: {"sleep": 6.0, **expected}})
                 self.assertEqual(flags, expected_flags)
+
+        night = {**base, "asleep_hours": 24, "core_hours": 20, "deep_hours": 2, "rem_hours": 2.02}
+        payload = summary(sleep={"has_stages": True, "nights": [night]})
+        rows, _, flags = normalize(payload, ["sleep"], FIRST, DAY, DEVICE_ZONE)
+        self.assertEqual(rows, {DAY: {"sleep": 24.0}})
+        self.assertEqual(flags, ["sleep_stages_inconsistent"])
 
     def test_summary_cutoff_bounds_buckets_nights_and_workouts_by_instant(self):
         day = date(2026, 11, 1)
