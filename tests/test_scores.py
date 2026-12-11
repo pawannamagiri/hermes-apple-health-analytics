@@ -67,13 +67,14 @@ class DailyScoresTests(unittest.TestCase):
         self.assertEqual(daily("sleep", rows, DAY), result)
 
     def test_sleep_debt_offsets_deficits_and_reports_gross_surplus(self):
-        rows = {ago(offset): {"sleep": 8.0} for offset in range(7)}
+        rows = {ago(offset): {"sleep": 8.0} for offset in range(8)}
         rows[ago(6)]["sleep"] = 6.0
         for hours, debt, surplus in ((9.0, 1.0, 1.0), (24.0, 0.0, 16.0)):
             with self.subTest(hours=hours):
                 rows[ago(2)]["sleep"] = hours
                 result = daily("sleep", rows, DAY, target_hours=8.0)
-                self.assertEqual(result["score"], 100.0)
+                self.assertEqual(result["scoring_target"]["prior_debt"], debt)
+                self.assertEqual(result["score"], round(100 * (8 / (8 + debt / 7)), 4))
                 self.assertEqual(result["shortfall_7d"]["value"], 2.0)
                 self.assertEqual(result["sleep_debt_7d"], {
                     "unit": "h",
@@ -99,10 +100,16 @@ class DailyScoresTests(unittest.TestCase):
     def test_sleep_debt_requires_seven_valid_nights(self):
         for hours in (None, -1.0, 0.0, 24.00001, float("nan"), float("inf")):
             with self.subTest(hours=hours):
-                rows = {ago(offset): {"sleep": 8.0} for offset in (0, 1, 2, 4, 5, 6)}
+                rows = {ago(offset): {"sleep": 8.0} for offset in (0, 1, 2, 4, 5, 6, 7)}
+                rows[ago(7)]["sleep"] = 6.0
                 if hours is not None:
                     rows[ago(3)] = {"sleep": hours}
                 result = daily("sleep", rows, DAY, target_hours=8.0)
+                self.assertEqual(result["scoring_target"], {
+                    "value": 8.0, "unit": "h", "method": "base_only", "prior_n": 6,
+                    "prior_debt": None, "extra": 0.0, "reason": "incomplete_window",
+                })
+                self.assertEqual(result["score"], 100.0)
                 self.assertEqual(result["shortfall_7d"]["observed_n"], 6)
                 self.assertEqual(result["sleep_debt_7d"], {
                     "unit": "h",
@@ -140,6 +147,66 @@ class DailyScoresTests(unittest.TestCase):
         self.assertEqual(daily("sleep", rows, DAY), result)
         rows[ago(-1)] = {"sleep": 24.0}
         self.assertEqual(daily("sleep", rows, DAY), result)
+
+    def test_sleep_scoring_target_matches_preceding_next_night(self):
+        rows = {ago(offset): {"sleep": 7.0} for offset in range(8)}
+        rows[ago(7)]["sleep"] = 4.0
+        rows[DAY]["sleep"] = 7.5
+
+        result = daily("sleep", rows, DAY, target_hours=8.0)
+        preceding = daily("sleep", rows, ago(1), target_hours=8.0)["next_night"]
+        self.assertEqual(preceding["wake_date"], DAY.isoformat())
+        self.assertEqual(preceding["base_target"], result["target"])
+        self.assertEqual(result["scoring_target"], {
+            "value": preceding["value"], "unit": "h", "method": "prior_net_debt_7d",
+            "prior_n": 7, "prior_debt": 10.0, "extra": preceding["extra"], "reason": None,
+        })
+        self.assertEqual(result["score"], round(100 * (7.5 / (8 + 10 / 7)), 4))
+        self.assertEqual(result["sleep_debt_7d"]["value"], 6.5)
+        self.assertEqual(result["next_night"]["value"], round(8 + 6.5 / 7, 4))
+
+        rows[ago(-1)] = {"sleep": 24.0}
+        self.assertEqual(daily("sleep", rows, DAY, target_hours=8.0), result)
+        rows[DAY]["sleep"] = 24.0
+        updated = daily("sleep", rows, DAY, target_hours=8.0)
+        self.assertEqual(updated["scoring_target"], result["scoring_target"])
+
+    def test_automatic_scoring_target_uses_history_through_day_minus_35(self):
+        rows = {ago(offset): {"sleep": 9.0} for offset in range(22, 36)}
+        rows.update({ago(offset): {"sleep": 7.0} for offset in range(1, 8)})
+        rows[DAY] = {"sleep": 8.0}
+
+        result = daily("sleep", rows, DAY)
+        self.assertEqual(result["target"]["value"], 9.0)
+        self.assertEqual(result["scoring_target"]["prior_debt"], 14.0)
+        self.assertEqual(result["scoring_target"]["value"], 11.0)
+        preceding = daily("sleep", rows, ago(1))["next_night"]
+        self.assertEqual(result["scoring_target"]["value"], preceding["value"])
+        rows[ago(36)] = {"sleep": 24.0}
+        self.assertEqual(daily("sleep", rows, DAY), result)
+
+        del rows[ago(35)]
+        updated = daily("sleep", rows, DAY)
+        self.assertEqual(updated["target"], result["target"])
+        self.assertEqual(updated["sleep_debt_7d"], result["sleep_debt_7d"])
+        self.assertEqual(updated["scoring_target"]["prior_debt"], 13.0)
+        self.assertEqual(updated["scoring_target"]["value"], round(9 + 13 / 7, 4))
+
+    def test_sleep_scoring_target_caps_without_raising_score(self):
+        rows = {ago(offset): {"sleep": 8.0} for offset in range(8)}
+        at_limit = daily("sleep", rows, DAY, target_hours=10.0)
+        self.assertEqual(at_limit["scoring_target"]["value"], 12.0)
+        self.assertIsNone(at_limit["scoring_target"]["reason"])
+
+        rows[ago(7)]["sleep"] = 1.0
+        capped = daily("sleep", rows, DAY, target_hours=10.0)
+        self.assertEqual(capped["scoring_target"], {
+            "value": 12.0, "unit": "h", "method": "prior_net_debt_7d", "prior_n": 7,
+            "prior_debt": 21.0, "extra": 2.0, "reason": "capped_at_12h",
+        })
+        self.assertEqual(capped["score"], at_limit["score"])
+        preceding = daily("sleep", rows, ago(1), target_hours=10.0)["next_night"]
+        self.assertIsNone(preceding["value"])
 
     def test_next_night_applies_upper_limit_before_rounding(self):
         rows = {ago(offset): {"sleep": 8.0} for offset in range(7)}
@@ -193,10 +260,12 @@ class DailyScoresTests(unittest.TestCase):
 
     def test_recovery_equal_signal_weights_inverse_rhr_and_log_hrv_floors(self):
         rows = {
-            ago(offset): {"heart_rate_variability": 40.0, "resting_heart_rate": 60.0}
+            ago(offset): {"heart_rate_variability": 40.0, "resting_heart_rate": 60.0, "sleep": 7.0}
             for offset in range(1, 15)
         }
-        rows[DAY] = {"heart_rate_variability": 40.0, "resting_heart_rate": 60.0, "sleep": 3.0}
+        rows[DAY] = {
+            "heart_rate_variability": 40.0, "resting_heart_rate": 60.0, "sleep": 3.0, "in_bed": 4.0,
+        }
         self.assertEqual(daily("recovery", rows, DAY)["score"], 50.0)
         rows[DAY].update(heart_rate_variability=40.0 * exp(0.1), resting_heart_rate=56.0)
         result = daily("recovery", rows, DAY)
@@ -207,6 +276,10 @@ class DailyScoresTests(unittest.TestCase):
         self.assertEqual(result["components"]["resting_heart_rate"]["weight"], 0.5)
         self.assertEqual(result["components"]["sleep"]["role"], "context")
         self.assertEqual(result["components"]["sleep"]["weight"], 0)
+        sleep = daily("sleep", rows, DAY)
+        self.assertEqual(sleep["score"], 43.125)
+        self.assertEqual(result["components"]["sleep"]["score"], sleep["score"])
+        self.assertEqual(result["components"]["sleep"]["scoring_target"], sleep["scoring_target"])
         self.assertEqual(result["quality"]["eligible_signals"], 2)
         self.assertNotIn("sleep_debt_7d", result)
         self.assertNotIn("next_night", result)
@@ -222,18 +295,26 @@ class DailyScoresTests(unittest.TestCase):
         for kind, result in (("sleep", sleep), ("recovery", sleep_context)):
             with self.subTest(kind=kind):
                 self.assertEqual(result["target"]["value"], target_hours)
+                self.assertEqual(result["scoring_target"]["value"], target_hours)
+                self.assertEqual(result["scoring_target"]["prior_debt"], 0.0)
+                self.assertEqual(result["scoring_target"]["extra"], 0.0)
                 self.assertEqual(result["score"], 73.8602)
 
         self.assertEqual(sleep["shortfall_7d"]["value"], 2.1235)
         self.assertEqual(sleep["next_night"]["base_target"]["value"], target_hours)
         self.assertEqual(daily("sleep", rows, DAY)["target"]["value"], 8.1235)
 
-    def test_next_night_uses_unrounded_debt_and_base_target(self):
+    def test_scoring_target_and_next_night_use_unrounded_debt_and_base(self):
         target_hours = 8.123456
-        rows = {ago(offset): {"sleep": target_hours} for offset in range(7)}
+        rows = {ago(offset): {"sleep": target_hours} for offset in range(8)}
         rows[DAY]["sleep"] = 8.122801
+        rows[ago(7)]["sleep"] = 8.122801
 
         result = daily("sleep", rows, DAY, target_hours=target_hours)
+        self.assertEqual(result["score"], 99.9908)
+        self.assertEqual(result["scoring_target"]["prior_debt"], 0.0007)
+        self.assertEqual(result["scoring_target"]["extra"], 0.0001)
+        self.assertEqual(result["scoring_target"]["value"], 8.1235)
         self.assertEqual(result["sleep_debt_7d"]["value"], 0.0007)
         self.assertEqual(result["next_night"]["extra"], 0.0001)
         self.assertEqual(result["next_night"]["value"], 8.1235)

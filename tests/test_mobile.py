@@ -195,6 +195,44 @@ class MobileTests(unittest.TestCase):
         })
         self.assertEqual(result["data"], {"score": 73})
 
+    def test_automatic_recovery_reads_oldest_sleep_for_prior_debt(self):
+        ctx = Connector(device(["sleep", "resting_heart_rate"]))
+        day = date(2026, 3, 8)
+        # D-35 gives D-7 its 14th prior observation and changes its base goal.
+        nights = [
+            {"end": f"{day - timedelta(days=offset)}T12:00:00Z", "asleep_hours": 6 if 1 <= offset <= 7 else 7}
+            for offset in (*range(21), 35)
+        ]
+        nights[-1]["start"] = "2026-02-01T04:00:00Z"
+        ctx.change_receipt = lambda receipt: receipt["result"]["data"].update(sleep={"nights": nights})
+
+        result = self.run_tool(ctx, kind="recovery", date=day.isoformat(), timezone="America/Chicago")
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual([name for name, _ in ctx.calls], ["mobile_devices", "mobile_health_summary"])
+        self.assertEqual(ctx.saved_query, {
+            "start": "2026-01-31T00:00:00-06:00", "end": "2026-03-09T00:00:00-05:00",
+            "metrics": ["sleep", "resting_heart_rate"], "interval": "day",
+        })
+        self.assertEqual(result["range"]["start_date"], "2026-02-01")
+        sleep = result["data"]["components"]["sleep"]
+        self.assertEqual(sleep["target"], {"value": 7, "unit": "h", "source": "prior_q75", "estimated": True})
+        self.assertEqual(sleep["scoring_target"], {
+            "value": 8, "unit": "h", "method": "prior_net_debt_7d", "prior_n": 7,
+            "prior_debt": 7, "extra": 1, "reason": None,
+        })
+        self.assertEqual(sleep["score"], 87.5)
+
+    def test_heart_only_recovery_keeps_28_day_window(self):
+        ctx = Connector(device(["resting_heart_rate"]), device(["sleep"], "write-only", ["health.write"]))
+        result = self.run_tool(ctx, kind="recovery", date="2026-03-08", timezone="America/Chicago")
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["missing_categories"], ["sleep", "heart_rate_variability"])
+        self.assertEqual(result["range"]["start_date"], "2026-02-08")
+        self.assertEqual(ctx.saved_query, {
+            "start": "2026-02-08T00:00:00-06:00", "end": "2026-03-09T00:00:00-05:00",
+            "metrics": ["resting_heart_rate"], "interval": "day",
+        })
+
     def test_sleep_goal_precedence_and_queries_across_profiles(self):
         first, second = (Connector(device(["sleep"])) for _ in range(2))
         first.settings["sleep_goal_hours"] = 7.5
@@ -204,17 +242,31 @@ class MobileTests(unittest.TestCase):
             ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
 
         cases = (
-            (first, {}, 7.5, "profile", 80, 1.5),
-            (second, {}, 8, "adult_default", 75, 2),
-            (first, {"target_hours": 10}, 10, "explicit", 60, 4),
+            (first, {}, 7.5, "profile", 80, 1.5, "2026-02-08", "2026-02-09"),
+            (second, {}, 8, "adult_default", 75, 2, "2026-02-01", "2026-02-02"),
+            (first, {"target_hours": 10}, 10, "explicit", 60, 4, "2026-02-08", "2026-02-09"),
         )
-        for ctx, options, target, source, score, shortfall in cases:
+        for ctx, options, target, source, score, shortfall, query_start, start_date in cases:
             with self.subTest(source=source):
+                ctx.calls.clear()
                 result = self.run_tool(ctx, kind="sleep", timezone="UTC", **options)
                 self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(result["range"]["start_date"], start_date)
+                self.assertEqual(ctx.calls, [
+                    ("mobile_devices", {}),
+                    ("mobile_health_summary", {
+                        "start": f"{query_start}T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
+                        "metrics": ["sleep"], "interval": "day", "device_id": DEVICE,
+                        "wait_seconds": 15, "notify_when_ready": False,
+                    }),
+                ])
                 data = result["data"]
                 self.assertEqual(data["target"], {
                     "value": target, "source": source, "unit": "h", "estimated": source == "adult_default",
+                })
+                self.assertEqual(data["scoring_target"], {
+                    "value": target, "unit": "h", "method": "base_only", "prior_n": 0,
+                    "prior_debt": None, "extra": 0, "reason": "incomplete_window",
                 })
                 self.assertEqual(data["score"], score)
                 self.assertEqual(data["shortfall_7d"]["value"], shortfall)
@@ -223,17 +275,6 @@ class MobileTests(unittest.TestCase):
                 self.assertEqual(scenario["wake_date"], "2026-03-10")
                 self.assertEqual(scenario["base_target"], data["target"])
                 self.assertIsNone(scenario["value"])
-
-        self.assertEqual(first.calls[:2], second.calls)
-        self.assertEqual(first.calls[2:], second.calls)
-        self.assertEqual(second.calls, [
-            ("mobile_devices", {}),
-            ("mobile_health_summary", {
-                "start": "2026-02-02T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
-                "metrics": ["sleep"], "interval": "day", "device_id": DEVICE,
-                "wait_seconds": 15, "notify_when_ready": False,
-            }),
-        ])
 
     def test_invalid_sleep_goal_is_scoped_and_validated_before_dispatch(self):
         ctx = Connector(device(["sleep", "workouts"]))
@@ -346,10 +387,10 @@ class MobileTests(unittest.TestCase):
     def test_verifies_terminal_payload_bounds_and_device_zone(self):
         cases = (
             ({}, "ok", None),
-            ({"interval": "day", "start": "2026-02-07T05:59:59Z", "end": "2026-03-09T05:00:01Z",
+            ({"interval": "day", "start": "2026-01-31T05:59:59Z", "end": "2026-03-09T05:00:01Z",
               "time_zone": "America/Winnipeg"}, "ok", None),
             ({"interval": "week"}, "error", "request_mismatch"),
-            ({"start": "2026-02-07T06:00:01.000001Z"}, "error", "request_mismatch"),
+            ({"start": "2026-01-31T06:00:01.000001Z"}, "error", "request_mismatch"),
             ({"end": "2026-03-09T05:00:02Z"}, "error", "request_mismatch"),
             ({"start": "private-error"}, "error", "invalid_response"),
             ({"end": None}, "error", "invalid_response"),
@@ -449,7 +490,7 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.5.0")
+        self.assertEqual(opted_in["algorithm_version"], "0.6.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])

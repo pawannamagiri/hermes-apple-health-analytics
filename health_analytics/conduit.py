@@ -8,8 +8,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .history import history
 from .mobile import (
-    DAY, HISTORY_KINDS, LOOKBACK, OBSERVATION_CLOCK_SKEW, AnalyticsError,
-    _daily_analytics, _midnight, _wanted_metrics, _with_sleep_goal,
+    DAY, HISTORY_KINDS, OBSERVATION_CLOCK_SKEW, AnalyticsError,
+    _daily_analytics, _lookback, _midnight, _wanted_metrics, _with_sleep_goal,
 )
 from .normalize import (
     _SERIES, _activity_code, _normalize_sessions, _normalize_workouts, _number, _sleep_stages, _timestamp,
@@ -241,9 +241,8 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     day = requested_day or (today - DAY if kind in HISTORY_KINDS else today)
     if day > today:
         raise AnalyticsError("future_date")
-    lookback = args.get("days", 28) - 1 if kind in HISTORY_KINDS else LOOKBACK[kind]
     try:
-        first = day - timedelta(days=lookback)
+        first = day - timedelta(days=_lookback(args, metrics))
         start = _midnight(first, device_zone)
         day_start, next_midnight = _midnight(day, device_zone), _midnight(day + DAY, device_zone)
     except (ValueError, OverflowError, OSError):
@@ -271,11 +270,13 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
 
     rows, data = {}, None
     sessions, complete = None, False
-    dates = {"from": first.isoformat(), "to": min(day, sync_day).isoformat()}
+    last = min(day, sync_day).isoformat()
     for action in ("daily", "sleep", "workouts"):
         requested = [metric for metric in metrics if _METRICS[metric][1] == action]
         if not requested:
             continue
+        action_first = day - timedelta(days=_lookback(args, requested))
+        dates = {"from": action_first.isoformat(), "to": last}
         query = {"action": action, "device": device["id"], **dates}
         if action == "daily":
             query["metrics"] = [_METRICS[metric][2] for metric in requested]
@@ -295,7 +296,7 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
             flags.update(data["flags"])
         else:
             sessions, complete = _normalize_sessions(
-                response.get("workouts"), first, day, device_zone, cutoff, flags,
+                response.get("workouts"), action_first, day, device_zone, cutoff, flags,
                 limit=_WORKOUT_LIMIT, truncated=response.get("truncated", False),
                 maybe_truncated=False, adapt=_workout_summary,
             )

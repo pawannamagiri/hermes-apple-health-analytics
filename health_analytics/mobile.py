@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "0.5.0"
+ALGORITHM_VERSION = "0.6.0"
 DAY = timedelta(days=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
 OBSERVATION_CLOCK_SKEW = timedelta(minutes=5)
@@ -25,7 +25,6 @@ KIND_METRICS = {
     "trend": (),
     "patterns": ("sleep", "exercise_minutes"),
 }
-LOOKBACK = {"sleep": 34, "recovery": 28, "strain": 28, "workouts": 0}
 HISTORY_KINDS = {"trend", "patterns"}
 SLEEP_TARGET_KINDS = {"sleep", "recovery"}
 TRIMP_CURVES = ("banister_male", "banister_female")
@@ -57,7 +56,10 @@ TOOL_SCHEMA = {
             "series": {"type": "boolean", "description": "Include daily points for trend."},
             "target_hours": {
                 "type": "number", "minimum": 4, "maximum": 12,
-                "description": "Sleep or recovery only. Omit unless the user explicitly overrides the sleep target for this request.",
+                "description": (
+                    "Sleep or recovery only. Set only if the user explicitly overrides the base sleep goal for this request. "
+                    "The scoring target also accounts for sleep debt from the prior seven nights when available."
+                ),
             },
             "max_hr_bpm": {
                 "type": "integer", "minimum": 60, "maximum": 250,
@@ -331,6 +333,24 @@ def _wanted_metrics(args):
     return KIND_METRICS[kind]
 
 
+def _lookback(args, metrics):
+    kind = args["kind"]
+    if kind in HISTORY_KINDS:
+        return args.get("days", 28) - 1
+    if kind == "workouts":
+        return 0
+
+    from .scores import DEBT_NIGHTS, PRIOR_DAYS
+
+    if (
+        kind in SLEEP_TARGET_KINDS and "sleep" in metrics
+        and "target_hours" not in args and "sleep_goal_hours" not in args
+    ):
+        # Estimating the base goal for D-7 needs the preceding 28 nights.
+        return DEBT_NIGHTS + PRIOR_DAYS
+    return PRIOR_DAYS
+
+
 def _daily_analytics(args, rows, day, *, sessions=None, complete=False):
     from .scores import daily
 
@@ -415,13 +435,12 @@ def _apply(ctx, args, envelope, source, session_id):
     if day > today:
         raise AnalyticsError("future_date")
     wanted = _wanted_metrics(args)
-    lookback = args.get("days", 28) - 1 if kind in HISTORY_KINDS else LOOKBACK[kind]
+    lookback = _lookback(args, ())
     try:
         first = day - timedelta(days=lookback)
         day_start = _midnight(day, zone)
         next_midnight = _midnight(day + DAY, zone)
         first_midnight = _midnight(first, zone)
-        sleep_start = _midnight(first - DAY, zone) if "sleep" in wanted else first_midnight
     except (ValueError, OverflowError, OSError):
         raise AnalyticsError("invalid_date") from None
     cutoff = min(now.replace(microsecond=0), next_midnight)
@@ -461,7 +480,15 @@ def _apply(ctx, args, envelope, source, session_id):
     metrics = [metric for metric in wanted if metric in scopes[device_id]]
     envelope["missing_categories"] = [metric for metric in wanted if metric not in metrics]
 
-    start = sleep_start if "sleep" in metrics else first_midnight
+    granted_lookback = _lookback(args, metrics)
+    try:
+        if granted_lookback != lookback:
+            first = day - timedelta(days=granted_lookback)
+            first_midnight = _midnight(first, zone)
+            date_range.update(start_date=first.isoformat(), start=first_midnight.astimezone(zone).isoformat())
+        start = _midnight(first - DAY, zone) if "sleep" in metrics else first_midnight
+    except (ValueError, OverflowError, OSError):
+        raise AnalyticsError("invalid_date") from None
     if cutoff <= start:
         raise AnalyticsError("empty_range", "unavailable")
     query = {

@@ -103,13 +103,14 @@ class ConduitTests(unittest.TestCase):
         }]
         nights.extend(
             {"night_ending": (DAY - timedelta(days=offset)).isoformat(), "asleep": minutes}
-            for offset, minutes in enumerate((600, 420, 420, 420, 420, 420), start=1)
+            for offset, minutes in enumerate((600, 420, 420, 420, 420, 420, 420), start=1)
         )
+        nights.append({"night_ending": "2026-02-08", "asleep": 480})
         ctx.responses["sleep"] = {"unit": "min", "nights": nights}
         result = self.apply(ctx, "sleep")
         self.assert_actions(ctx, "overview", "sleep", "overview")
         self.assertEqual(ctx.calls[1][2], {
-            "action": "sleep", "device": DEVICE_ID, "from": "2026-02-02", "to": "2026-03-08",
+            "action": "sleep", "device": DEVICE_ID, "from": "2026-02-08", "to": "2026-03-08",
         })
         self.assertEqual(result["date"], DAY.isoformat())
         self.assertEqual(result["range"]["timezone"], ZONE.key)
@@ -121,6 +122,11 @@ class ConduitTests(unittest.TestCase):
         })
         data = result["data"]
         self.assertEqual(data["components"]["sleep"]["value"], 7.5)
+        self.assertEqual(data["components"]["sleep"]["prior_n"], 8)
+        self.assertEqual(data["scoring_target"], {
+            "value": 8.5714, "unit": "h", "method": "prior_net_debt_7d", "prior_n": 7,
+            "prior_debt": 4, "extra": 0.5714, "reason": None,
+        })
         self.assertEqual(data["details"]["deep"], 1)
         self.assertEqual(data["timing_consistency_14d"]["night_end"], {"median_change": None, "pair_n": 0})
         self.assertEqual(data["shortfall_7d"]["value"], 5.5)
@@ -148,12 +154,15 @@ class ConduitTests(unittest.TestCase):
         result = self.apply(ctx, "recovery", device_id=DEVICE_ID)
         self.assert_actions(ctx, "overview", "daily", "sleep", "overview")
         self.assertEqual(ctx.calls[1][2]["metrics"], ["heart_rate_variability", "resting_heart_rate"])
+        self.assertEqual([ctx.calls[i][2]["from"] for i in (1, 2)], ["2026-02-08", "2026-02-01"])
+        self.assertEqual(result["range"]["start_date"], "2026-02-01")
         self.assertEqual(result["data"]["components"]["heart_rate_variability"]["value"], 30)
         self.assertEqual(result["data"]["components"]["sleep"]["value"], 7)
         self.assertGreater(result["data"]["score"], 50)
 
         automatic = result["data"]
-        expected_calls = ctx.calls[:]
+        expected_calls = deepcopy(ctx.calls)
+        expected_calls[2][2]["from"] = "2026-02-08"
         for goal, options, target, source in (
             (10, {}, 10, "profile"),
             ("invalid", {"target_hours": 7.5}, 7.5, "explicit"),
@@ -165,11 +174,30 @@ class ConduitTests(unittest.TestCase):
                 result = json.loads(health_analytics(ctx, args, session_id=SESSION))
                 self.assertEqual(ctx.calls, expected_calls)
                 self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(result["range"]["start_date"], "2026-02-08")
                 self.assertEqual(result["data"]["score"], automatic["score"])
                 sleep = result["data"]["components"]["sleep"]
                 self.assertEqual(sleep["target"], {"value": target, "source": source, "unit": "h", "estimated": False})
                 self.assertEqual(sleep["score"], round(100 * 7 / target, 4))
                 self.assertEqual(sleep["weight"], 0)
+
+        ctx.calls.clear()
+        ctx.settings.pop("sleep_goal_hours")
+        ctx.overview["devices"][0]["categories_shared"] = ["heart"]
+        result = self.apply(ctx, "recovery", device_id=DEVICE_ID)
+        self.assert_actions(ctx, "overview", "daily", "overview")
+        self.assertEqual(ctx.calls[1], expected_calls[1])
+        self.assertEqual(result["range"]["start_date"], "2026-02-08")
+        self.assertEqual(result["missing_categories"], ["sleep"])
+
+    def test_recovery_rejects_daily_response_from_the_wider_sleep_range(self):
+        for change in ({"from": "2026-02-01"}, {"days": [{"date": "2026-02-07"}]}):
+            with self.subTest(change=change):
+                ctx = Conduit(device("heart", "sleep"))
+                ctx.responses["daily"] = {"units": {}, "days": [], **change}
+                with self.assertRaisesRegex(AnalyticsError, "request_mismatch"):
+                    self.apply(ctx, "recovery")
+                self.assert_actions(ctx, "overview", "daily")
 
     def test_sleep_goal_requires_conduit_authorization_before_validation(self):
         ctx = Conduit(device("sleep"))
@@ -394,6 +422,7 @@ class ConduitTests(unittest.TestCase):
             {"device": "private other name"}, {"device_id": "other-device"}, {"to": "2026-03-07"},
             {"last_sync": "2026-03-09T01:00:01Z (59 min ago)"},
             {"nights": [{"night_ending": "2026-03-09", "asleep": 180}]},
+            {"nights": [{"night_ending": "2026-01-31", "asleep": 180}]},
         ):
             with self.subTest(change=change):
                 ctx = Conduit(device("sleep"))

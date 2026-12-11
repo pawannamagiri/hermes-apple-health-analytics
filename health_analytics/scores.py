@@ -3,10 +3,12 @@
 Sleep uses 85% capped duration adequacy and 15% valid asleep/in-bed
 efficiency, or duration alone. Its automatic target is the inclusive 75th
 percentile of at least 14 prior observations in 28 nights, bounded to 7–9 h,
-with an 8 h default. Seven-night shortfall sums each observed night's deficit
-against that night's own target. Net target deficit lets surplus offset
-deficits and requires seven valid nights. The next-night scenario adds one
-seventh of the net deficit to the next wake date's target.
+with an 8 h default. Duration scoring adds one seventh of the preceding seven
+nights' net target deficit when all seven are valid, up to a 12 h target.
+Seven-night shortfall sums each observed night's deficit against that night's
+own base target. Net target deficit lets surplus offset deficits and requires
+seven valid nights. The next-night scenario adds one seventh of the net
+deficit to the next wake date's base target.
 Sleep timing consistency uses the median shortest clock change, in minutes,
 for night starts and ends across adjacent calendar nights in the last 14
 nights, including the requested night. Each estimate needs five valid pairs
@@ -33,6 +35,8 @@ from statistics import mean, median, quantiles
 Rows = dict[date, dict[str, float]]
 PRIOR_DAYS = 28
 MIN_PRIOR = 14
+DEBT_NIGHTS = 7
+SLEEP_TARGET_LIMIT_TOLERANCE = 1e-12
 HIGHER_MEANS = {
     "sleep": "greater sleep adequacy",
     "recovery": "more favorable recovery signals relative to personal history",
@@ -44,7 +48,7 @@ def daily(kind: str, rows: Rows, day: date, target_hours: float | None = None) -
     """Score the requested day with strictly earlier reference observations.
 
     An explicit sleep target must be finite and between 4 and 12 hours.
-    The returned target preserves its supplied precision.
+    Returned targets preserve its supplied precision when used directly.
     Descriptive baselines are prior medians, even when too sparse for scoring.
     Deltas and directions are measured minus baseline, in the original unit.
     Missing or invalid observations are omitted from reference statistics.
@@ -73,12 +77,18 @@ def daily(kind: str, rows: Rows, day: date, target_hours: float | None = None) -
         "higher_means": HIGHER_MEANS[kind],
         **result,
     })
-    if target_hours is not None:
+    if target_hours is not None and kind in ("sleep", "recovery"):
         if kind == "sleep":
-            rounded["target"]["value"] = target_hours
+            sleep, rounded_sleep = result, rounded
             rounded["next_night"]["base_target"]["value"] = target_hours
-        elif kind == "recovery":
-            rounded["components"]["sleep"]["target"]["value"] = target_hours
+            if result["next_night"]["value"] == target_hours:
+                rounded["next_night"]["value"] = target_hours
+        else:
+            sleep = result["components"]["sleep"]
+            rounded_sleep = rounded["components"]["sleep"]
+        rounded_sleep["target"]["value"] = target_hours
+        if sleep["scoring_target"]["value"] == target_hours:
+            rounded_sleep["scoring_target"]["value"] = target_hours
     return rounded
 
 
@@ -144,16 +154,58 @@ def _sleep_target(prior, explicit):
     return {"value": target, "unit": "h", "source": source, "estimated": True}
 
 
+def _sleep_gaps(rows, day, explicit, start):
+    gaps = []
+    for offset in range(start, min(start + DEBT_NIGHTS, day.toordinal())):
+        night = day - timedelta(days=offset)
+        hours = _value(rows.get(night, {}), "sleep")
+        if hours is None:
+            continue
+        prior = _history(rows, night, "sleep")
+        target = _sleep_target(prior, explicit)["value"]
+        gaps.append(target - hours)
+    return gaps
+
+
+def _net_sleep_debt(gaps):
+    return max(0.0, fsum(gaps)) if len(gaps) == DEBT_NIGHTS else None
+
+
+def _sleep_scoring_target(rows, day, explicit, base):
+    gaps = _sleep_gaps(rows, day, explicit, start=1)
+    debt = _net_sleep_debt(gaps)
+    extra = 0.0 if debt is None else debt / DEBT_NIGHTS
+    value = base + extra
+    reason = None
+    if debt is None:
+        reason = "incomplete_window"
+    elif value > 12:
+        if value - 12 > SLEEP_TARGET_LIMIT_TOLERANCE:
+            reason = "capped_at_12h"
+        value = 12.0
+        extra = value - base
+    return {
+        "value": value,
+        "unit": "h",
+        "method": "base_only" if debt is None else "prior_net_debt_7d",
+        "prior_n": len(gaps),
+        "prior_debt": debt,
+        "extra": extra,
+        "reason": reason,
+    }
+
+
 def _sleep_snapshot(rows, day, explicit):
     row = rows.get(day, {})
     hours = _value(row, "sleep")
     in_bed = _value(row, "in_bed")
     prior = _history(rows, day, "sleep")
     target = _sleep_target(prior, explicit)
+    scoring_target = _sleep_scoring_target(rows, day, explicit, target["value"])
     duration = efficiency = score = None
     duration_weight = efficiency_weight = 0
     if hours is not None:
-        duration = 100 * min(hours / target["value"], 1)
+        duration = 100 * min(hours / scoring_target["value"], 1)
         score = duration
         duration_weight = 1
         if in_bed and hours <= in_bed:
@@ -164,6 +216,7 @@ def _sleep_snapshot(rows, day, explicit):
     return {
         "score": score,
         "target": target,
+        "scoring_target": scoring_target,
         "components": {
             "sleep": {
                 **_comparison(hours, "h", prior),
@@ -203,18 +256,9 @@ def _timing_consistency(rows, day):
 
 def _sleep(rows, day, explicit):
     result = _sleep_snapshot(rows, day, explicit)
-    gaps = []
-    for offset in range(min(7, day.toordinal())):
-        night = day - timedelta(days=offset)
-        hours = _value(rows.get(night, {}), "sleep")
-        if hours is None:
-            continue
-        prior = _history(rows, night, "sleep")
-        target = _sleep_target(prior, explicit)["value"]
-        gaps.append(target - hours)
-
-    complete = len(gaps) == 7
-    debt = max(0.0, fsum(gaps)) if complete else None
+    gaps = _sleep_gaps(rows, day, explicit, start=0)
+    debt = _net_sleep_debt(gaps)
+    complete = debt is not None
 
     row = rows.get(day, {})
     details = {key: _value(row, key) for key in ("in_bed", "awake", "deep", "rem", "core")}
@@ -228,13 +272,13 @@ def _sleep(rows, day, explicit):
             "value": sum(max(gap, 0.0) for gap in gaps) if gaps else None,
             "unit": "h",
             "observed_n": len(gaps),
-            "missing_n": 7 - len(gaps),
+            "missing_n": DEBT_NIGHTS - len(gaps),
         },
         "sleep_debt_7d": {
             "unit": "h",
             "method": "net_target_deficit",
             "observed_n": len(gaps),
-            "missing_n": 7 - len(gaps),
+            "missing_n": DEBT_NIGHTS - len(gaps),
             "value": debt,
             "surplus": fsum(-gap for gap in gaps if gap < 0) if complete else None,
             "confidence": "limited" if complete else "unavailable",
@@ -250,7 +294,6 @@ def _next_night(rows, day, explicit, debt):
     # The next wake date's prior window includes the requested night.
     prior = _history(rows, day, "sleep", start=0, stop=PRIOR_DAYS)
     base_target = _sleep_target(prior, explicit)
-    spread_nights = 7
     extra = value = None
     if debt is None:
         reason = "incomplete_window"
@@ -258,10 +301,10 @@ def _next_night(rows, day, explicit, debt):
         reason = "outside_date_range"
     else:
         reason = None
-        extra = debt / spread_nights
+        extra = debt / DEBT_NIGHTS
         value = base_target["value"] + extra
         # Allow floating-point noise at the 12-hour limit.
-        if value - 12 > 1e-12:
+        if value - 12 > SLEEP_TARGET_LIMIT_TOLERANCE:
             extra = value = None
             reason = "outside_target_range"
 
@@ -269,7 +312,7 @@ def _next_night(rows, day, explicit, debt):
         "wake_date": wake_date,
         "unit": "h",
         "method": "equal_spread_scenario",
-        "spread_nights": spread_nights,
+        "spread_nights": DEBT_NIGHTS,
         "base_target": base_target,
         "extra": extra,
         "value": value,
@@ -316,6 +359,7 @@ def _recovery(rows, day, explicit):
         "score": sleep["score"],
         "weight": 0,
         "target": sleep["target"],
+        "scoring_target": sleep["scoring_target"],
         "role": "context",
     }
     return {
