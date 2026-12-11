@@ -30,11 +30,13 @@ _SLEEP_STAGE_FIELDS = {
 }
 _SLEEP_ROUNDING_HOURS = 0.05
 _ACTIVITIES = frozenset({
-    "basketball", "cooldown", "cross_training", "cycling", "dance", "elliptical",
-    "functional_strength_training", "golf", "high_intensity_interval_training",
-    "hiking", "jump_rope", "mind_and_body", "mixed_cardio", "other", "pilates",
-    "rowing", "running", "soccer", "stair_climbing", "swimming", "tennis",
-    "traditional_strength_training", "walking", "yoga",
+    "badminton", "basketball", "boxing", "climbing", "cooldown", "core_training",
+    "cross_training", "cycling", "dance", "elliptical", "flexibility",
+    "functional_strength_training", "golf", "high_intensity_interval_training", "hiking",
+    "jump_rope", "martial_arts", "mind_and_body", "mixed_cardio", "other", "paddling",
+    "pilates", "rowing", "running", "skiing", "snowboarding", "soccer", "stair_climbing",
+    "strength_training", "surfing", "swimming", "tennis", "traditional_strength_training",
+    "walking", "wheelchair", "yoga",
 })
 _WORKOUT_LIMIT = 60
 _MAX_WORKOUT_MINUTES = 10_080
@@ -281,10 +283,14 @@ def _workout_heart_rate(workout: dict, flags: set[str]) -> tuple[float | None, f
     return mean, peak
 
 
+def _activity_code(activity: str) -> str:
+    return activity.strip().lower().replace(" ", "_")
+
+
 def _workout_item(workout: dict, flags: set[str]) -> dict[str, float | str | None]:
     activity = workout.get("activity_type")
     if isinstance(activity, str):
-        activity = activity.lower().replace(" ", "_")
+        activity = _activity_code(activity)
     if not isinstance(activity, str) or activity not in _ACTIVITIES:
         if activity is not None:
             flags.add("unknown_workout_activity")

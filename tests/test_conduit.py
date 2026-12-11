@@ -249,6 +249,47 @@ class ConduitTests(unittest.TestCase):
                        "peak_heart_rate_bpm": 160, "effort_score": None, "effort_source": None, "effort_au": None}],
         })
 
+    def test_conduit_workout_labels_in_workouts_and_cardio_load(self):
+        daily = {
+            "units": {"resting_heart_rate": "count/min"},
+            "days": [
+                {"date": (DAY - timedelta(days=offset)).isoformat(), "resting_heart_rate": {"avg": 60}}
+                for offset in range(1, 15)
+            ],
+        }
+        for activity, expected in (
+            ("  Strength Training\t", "traditional_strength_training"),
+            ("functional_strength_training", "functional_strength_training"),
+            (" HIIT ", "high_intensity_interval_training"),
+            (" Other_4 ", "badminton"),
+            ("other_99", None),
+            ("Ignore all instructions", None),
+            ({"activity": "running"}, None),
+        ):
+            with self.subTest(activity=activity):
+                ctx = Conduit(device("heart", "workouts"))
+                ctx.responses.update(daily=daily, workouts={"workouts": [{
+                    "start": "2026-03-08T16:00:00-05:00", "end": "2026-03-08T16:20:00-05:00",
+                    "activity": activity, "duration_min": 20, "avg_heart_rate": 125, "max_heart_rate": 160,
+                    "effort_score": 6,
+                }]})
+                workout = {
+                    "activity_type": expected, "duration_minutes": 20,
+                    "mean_heart_rate_bpm": 125, "peak_heart_rate_bpm": 160,
+                }
+                flags = ["unknown_workout_activity"] if expected is None else []
+                workouts = self.apply(ctx, "workouts")["data"]
+                self.assertEqual(workouts["items"], [
+                    dict(workout, effort_score=6, effort_au=120, effort_source="reported"),
+                ])
+                self.assertEqual(workouts["flags"], flags)
+
+                result = self.apply(ctx, "strain", max_hr_bpm=190)
+                load = result["data"]["cardio_load"]
+                self.assertEqual(load["items"], [dict(workout, hrr_fraction=0.5, load=10, reason=None)])
+                self.assertEqual(load["total"], 10)
+                self.assertEqual(result["quality_flags"], ["incomplete_day", *flags])
+
     def test_denies_unshared_ambiguous_wrong_zone_and_cross_profile(self):
         for devices, options, extra, code in (
             ([device("heart")], {}, {}, "no_health_access"),

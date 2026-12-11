@@ -93,7 +93,7 @@ Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart
 
 ## Read the contract
 
-Schema version 1 and algorithm version 0.2.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 0.2.1 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
 
 - `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
 - `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.

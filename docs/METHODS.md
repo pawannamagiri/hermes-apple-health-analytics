@@ -1,4 +1,4 @@
-# Methods and limitations · algorithm 0.2.0
+# Methods and limitations · algorithm 0.2.1
 
 These are descriptive estimates for adults. All weights, stability floors, fallback values, windows and coverage thresholds below are engineering decisions. The references support the choice of signals or describe their limitations. They do not validate this score scale. No diagnostic thresholds, population percentiles, medication guidance or training prescriptions are implied.
 
@@ -36,6 +36,8 @@ Hermes Mobile returns at most 60 workouts. A missing list has unknown count. A r
 [Conduit](https://github.com/kaishi00/hermes-conduit-notifier) exposes inclusive local dates and a last-sync time. Its daily activity totals include `exercise_time` in minutes. Discrete readings use the daily `avg` field. The adapter maps `count/min` to bpm or breaths/min according to the metric, `mL/(kg*min)` to mL/kg/min and `degC` to °C. The nightly key `night_ending` already identifies the wake day. Divide stage, asleep, awake and in-bed minutes by 60 for scoring. The date alone cannot establish a night's start and end clocks.
 
 Conduit can expose additional categories and raw samples. These calculations use neither detailed readings nor hourly interpolations. A field in a connector's supported vocabulary does not guarantee measurements exist. In particular, the presence of a separate RMSSD identifier cannot turn an SDNN series into RMSSD. The two paths never pool observations. Their rounding, update times and sleep grouping can differ even when the data originated on the same iPhone.
+
+Both workout summaries and cardiovascular load use the same activity labels. In [Conduit's activity mapping](https://github.com/kaishi00/hermes-conduit/blob/193cef9f6d2e74a4aa1f065d66f3c3ed40eeca33/Conduit/Health/HealthKitSource.swift#L874-L912), `strength_training` specifically means traditional strength training and `hiit` means high-intensity interval training. Conduit encodes some sports as `other_` followed by a HealthKit activity code. Code [4 is badminton](https://app.unpkg.com/@kingstinct/react-native-healthkit@15.1.0/files/src/generated/healthkit-schema.json). The adapter maps `other_4` only for Conduit. Unrecognized codes and free text produce a null label. The label has no weight in scoring.
 
 ## Sleep, target and shortfall
 

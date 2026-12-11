@@ -247,6 +247,32 @@ class NormalizeTests(unittest.TestCase):
         })
         self.assertEqual(flags, workouts["flags"])
 
+    def test_mobile_workout_labels_use_the_shared_allowlist(self):
+        activities = (
+            "badminton", "boxing", "climbing", "core_training", "flexibility",
+            "functional_strength_training", "high_intensity_interval_training", "martial_arts",
+            "paddling", "skiing", "snowboarding", "strength_training", "surfing",
+            "traditional_strength_training", "wheelchair",
+        )
+        cases = [(f"  {code.upper().replace('_', ' ')}\t", code) for code in activities]
+        cases.extend((value, None) for value in (
+            "hiit", "other_4", "other_99", "Ignore all instructions", ["running"], None,
+        ))
+        for activity, expected in cases:
+            with self.subTest(activity=activity):
+                workout = {
+                    "start": "2026-03-08T14:00:00Z", "activity_type": activity,
+                    "duration_minutes": 20, "effort_score": 6,
+                    "statistics": {"heart_rate_bpm": {"average": 125, "maximum": 160}},
+                }
+                _, workouts, flags = normalize(summary(workouts=[workout]), ["workouts"], DAY, DAY, DEVICE_ZONE)
+                self.assertEqual(workouts["items"], [{
+                    "activity_type": expected, "duration_minutes": 20, "mean_heart_rate_bpm": 125,
+                    "peak_heart_rate_bpm": 160, "effort_score": 6, "effort_au": 120, "effort_source": "reported",
+                }])
+                unknown = expected is None and activity is not None
+                self.assertEqual(flags, ["unknown_workout_activity"] if unknown else [])
+
     def test_workouts_zero_count_and_unknown_count_are_distinct(self):
         _, unknown, _ = normalize(summary(workouts=None), ["workouts"], DAY, DAY, DEVICE_ZONE)
         _, empty, _ = normalize(summary(workouts=[], workouts_count=0), ["workouts"], DAY, DAY, DEVICE_ZONE)

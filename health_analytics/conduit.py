@@ -11,7 +11,9 @@ from .mobile import (
     DAY, HISTORY_KINDS, LOOKBACK, OBSERVATION_CLOCK_SKEW, AnalyticsError,
     _daily_analytics, _midnight, _wanted_metrics,
 )
-from .normalize import _SERIES, _normalize_sessions, _normalize_workouts, _number, _sleep_stages, _timestamp
+from .normalize import (
+    _SERIES, _activity_code, _normalize_sessions, _normalize_workouts, _number, _sleep_stages, _timestamp,
+)
 
 
 # Analytics metric: (Conduit category, action, field, wire unit)
@@ -29,6 +31,11 @@ _METRICS = {
 }
 _TOTALS = {"exercise_minutes", "active_energy", "steps"}
 _WORKOUT_LIMIT = 200
+_ACTIVITY_ALIASES = {
+    "strength_training": "traditional_strength_training",
+    "hiit": "high_intensity_interval_training",
+    "other_4": "badminton",  # Conduit falls back to the HealthKit enum value for badminton.
+}
 
 
 def _authorize(ctx, session_id):
@@ -172,9 +179,13 @@ def _sleep_rows(response, query, rows, flags):
 
 
 def _workout_summary(entry):
+    activity = entry.get("activity")
+    if isinstance(activity, str):
+        code = _activity_code(activity)
+        activity = _ACTIVITY_ALIASES.get(code, code)
     heart_rate = {"average": entry.get("avg_heart_rate"), "maximum": entry.get("max_heart_rate")}
     return {
-        "start": entry["start"], "activity_type": entry.get("activity"),
+        "start": entry["start"], "activity_type": activity,
         "duration_minutes": entry.get("duration_min"),
         "effort_score": entry.get("effort_score"), "estimated_effort_score": entry.get("estimated_effort_score"),
         "statistics": {"heart_rate_bpm": heart_rate},
