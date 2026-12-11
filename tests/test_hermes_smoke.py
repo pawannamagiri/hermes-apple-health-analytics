@@ -21,10 +21,14 @@ from hermes_cli.plugins import discover_plugins, get_plugin_manager
 from tools.registry import registry
 
 discover_plugins()
-result = registry.dispatch("health_analytics", {
+trend = registry.dispatch("health_analytics", {
     "kind": "trend", "metric": "steps", "date": "2026-01-31", "days": 7, "timezone": "UTC",
 })
-print(json.dumps([get_plugin_manager().list_plugins(), result]))
+strain = registry.dispatch("health_analytics", {
+    "kind": "strain", "date": "2026-01-31", "timezone": "UTC",
+    "max_hr_bpm": 190, "trimp_curve": "banister_male",
+})
+print(json.dumps([get_plugin_manager().list_plugins(), trend, strain]))
 '''
 
 # The connector's receipt echoes only the health query, excluding transport options.
@@ -36,7 +40,7 @@ from datetime import datetime
 ACCESS = {
     "profile": "smoke",
     "devices": [{"id": "synthetic-phone", "grants": ["health.read"],
-                 "scope": {"health_metrics": ["steps"]}}],
+                 "scope": {"health_metrics": ["steps", "resting_heart_rate", "workouts"]}}],
 }
 
 
@@ -45,13 +49,29 @@ async def devices(args):
 
 
 async def summary(args):
-    assert datetime.fromisoformat(args["start"]).isoformat() == "2026-01-25T00:00:00+00:00"
+    if args["metrics"] == ["steps"]:
+        first_day = 25
+        counts = [100, 200, 300, 400, 500, 600, 700]
+        data = {"metrics": {"steps": {"unit": "steps", "total": sum(counts), "series": counts}}}
+    else:
+        assert sorted(args["metrics"]) == ["resting_heart_rate", "workouts"]
+        first_day = 3
+        data = {
+            "metrics": {"resting_heart_rate": {"unit": "bpm", "series": [60] * 14 + [None] * 15}},
+            "workouts_count": 1,
+            "workouts": [{
+                "start": "2026-01-31T12:00:00Z", "end": "2026-01-31T12:30:00Z",
+                "activity_type": "running", "duration_minutes": 30,
+                "statistics": {"heart_rate_bpm": {"average": 125}},
+                "source": "synthetic workout source",
+            }],
+        }
+    assert datetime.fromisoformat(args["start"]).isoformat() == f"2026-01-{first_day:02d}T00:00:00+00:00"
     assert datetime.fromisoformat(args["end"]).isoformat() == "2026-02-01T00:00:00+00:00"
-    assert args["metrics"] == ["steps"] and args["interval"] == "day"
+    assert args["interval"] == "day"
     assert args["device_id"] == "synthetic-phone"
-    bounds = [f"2026-01-{day:02d}T00:00:00Z" for day in range(25, 32)]
+    bounds = [f"2026-01-{day:02d}T00:00:00Z" for day in range(first_day, 32)]
     bounds.append("2026-02-01T00:00:00Z")
-    counts = [100, 200, 300, 400, 500, 600, 700]
     return json.dumps({
         "id": "0123456789abcdef0123456789abcdef",
         "status": "succeeded",
@@ -67,7 +87,7 @@ async def summary(args):
                 "interval": "day",
                 "time_zone": "UTC",
                 "buckets": [{"start": start, "end": end} for start, end in zip(bounds, bounds[1:])],
-                "metrics": {"steps": {"unit": "steps", "total": sum(counts), "series": counts}},
+                **data,
             },
         },
     })
@@ -84,7 +104,7 @@ def register(ctx):
 
 
 class HermesSmokeTest(unittest.TestCase):
-    def test_discovers_and_dispatches_steps_trend(self):
+    def test_discovers_and_dispatches_steps_trend_and_strain(self):
         hermes = importlib.util.find_spec("hermes_cli")
         if hermes is None:
             self.skipTest("Run with Hermes's Python to exercise native plugin discovery")
@@ -129,9 +149,9 @@ class HermesSmokeTest(unittest.TestCase):
             )
             self.assertEqual(child.returncode, 0, child.stderr + child.stdout)
 
-        plugins, raw = json.loads(child.stdout)
+        plugins, raw, raw_strain = json.loads(child.stdout)
         discovered = {plugin["name"]: plugin for plugin in plugins}
-        for name, version in ((PLUGIN, "0.1.0"), (CONNECTOR, "2.0.3")):
+        for name, version in ((PLUGIN, "0.2.0"), (CONNECTOR, "2.0.3")):
             self.assertIn(name, discovered)
             self.assertEqual(discovered[name]["version"], version)
             self.assertEqual(discovered[name]["source"], "user")
@@ -148,6 +168,14 @@ class HermesSmokeTest(unittest.TestCase):
         self.assertEqual(data["window"], {"start": "2026-01-25", "end": "2026-01-31"})
         self.assertEqual(data["coverage"], {"n": 7, "expected": 7, "missing": 0})
         self.assertEqual(data["median"], 400)
+
+        strain = json.loads(raw_strain)
+        self.assertEqual(strain["status"], "ok", strain)
+        self.assertIsNone(strain["data"]["score"])
+        load = strain["data"]["cardio_load"]
+        self.assertEqual(load["method"], "banister_male")
+        self.assertEqual(load["total"], 25.0723)
+        self.assertNotIn("synthetic workout source", raw_strain)
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Normalize the data returned by the mobile health summary connector."""
+"""Normalize shared health summaries."""
 
 from collections import Counter
 from datetime import date, datetime, time, timedelta, timezone, tzinfo
@@ -37,6 +37,7 @@ _ACTIVITIES = frozenset({
     "traditional_strength_training", "walking", "yoga",
 })
 _WORKOUT_LIMIT = 60
+_MAX_WORKOUT_MINUTES = 10_080
 
 Rows = dict[date, dict[str, float]]
 
@@ -289,7 +290,9 @@ def _workout_item(workout: dict, flags: set[str]) -> dict[str, float | str | Non
             flags.add("unknown_workout_activity")
         activity = None
 
-    minutes = _number(workout.get("duration_minutes"), flags, "invalid_workout_duration", maximum=10_080)
+    minutes = _number(
+        workout.get("duration_minutes"), flags, "invalid_workout_duration", maximum=_MAX_WORKOUT_MINUTES,
+    )
     mean, peak = _workout_heart_rate(workout, flags)
     score = _number(workout.get("effort_score"), flags, "invalid_workout_effort", minimum=1, maximum=10)
     source = "reported" if score is not None else None
@@ -342,6 +345,103 @@ def _normalize_workouts(
         flags.add("invalid_workouts")
 
     return {"count": count, "truncated": truncated, "items": items, "flags": sorted(flags)}
+
+
+def _workout_end(entry, workout, start, flags):
+    if "end" in entry:
+        return _timestamp(entry["end"])
+    minutes = _number(
+        workout.get("duration_minutes"), flags, "invalid_workout_duration",
+        maximum=_MAX_WORKOUT_MINUTES, allow_zero=False,
+    )
+    if minutes is None:
+        return None
+    try:
+        return start + timedelta(minutes=minutes)
+    except OverflowError:
+        return None
+
+
+def _cardio_workout_item(workout: dict, elapsed: timedelta, flags: set[str]) -> dict[str, float | str | None]:
+    item = _workout_item(workout, flags)
+    minutes = item["duration_minutes"]
+    # Allow nearest-minute rounding and shorter active time when the workout was paused.
+    if minutes is not None and minutes > (elapsed.total_seconds() + 30) / 60:
+        flags.add("invalid_workout_duration")
+        item["duration_minutes"] = None
+        item["effort_au"] = None
+
+    if item["mean_heart_rate_bpm"] is not None and item["peak_heart_rate_bpm"] is None:
+        supplied_peak = workout["statistics"]["heart_rate_bpm"].get("maximum")
+        if supplied_peak is not None:
+            # The scorer treats a nonnumeric peak as invalid and None as optional.
+            item["peak_heart_rate_bpm"] = "invalid"
+    return item
+
+
+def _normalize_sessions(
+    raw, first, day, zone, cutoff, flags, *, total=None, limit=_WORKOUT_LIMIT,
+    truncated=False, maybe_truncated=True, adapt=None,
+):
+    """Return validated workouts by local start date and whether the range list is complete."""
+    complete = truncated is False
+    if truncated is True:
+        flags.add("workouts_truncated")
+    elif not complete:
+        flags.add("invalid_workouts_truncation")
+    if not isinstance(raw, list):
+        flags.add("workouts_unavailable" if raw is None else "invalid_workouts")
+        return None, False
+
+    if total is not None and (type(total) is not int or total < len(raw)):
+        flags.add("invalid_workouts_count")
+        total = None
+        complete = False
+    if len(raw) > limit or (total is not None and total > len(raw)):
+        flags.add("workouts_truncated")
+        complete = False
+    elif len(raw) == limit and maybe_truncated and truncated is not True:
+        flags.add("workouts_maybe_truncated")
+        complete = False
+
+    intervals = []
+    for entry in raw[:limit]:
+        start = _timestamp(entry.get("start")) if isinstance(entry, dict) else None
+        try:
+            local_day = start.astimezone(zone).date() if start is not None else None
+        except (OverflowError, OSError):
+            local_day = None
+        if local_day is None:
+            flags.add("invalid_workout_date")
+            complete = False
+            continue
+        if not first <= local_day <= day:
+            flags.add("invalid_workout_bounds")
+            continue
+        workout = adapt(entry) if adapt is not None else entry
+        end = _workout_end(entry, workout, start, flags)
+        if end is None or end <= start or end > cutoff:
+            flags.add("invalid_workout_bounds")
+            complete = False
+            continue
+        intervals.append((start, end, local_day, workout))
+
+    sessions, latest_end = {}, None
+    intervals.sort(key=lambda interval: interval[:2])
+    for index, (start, end, local_day, workout) in enumerate(intervals):
+        following = intervals[index + 1] if index + 1 < len(intervals) else None
+        if following is not None and (start, end) == following[:2]:
+            flags.add("duplicate_workout_interval")
+        # Compare both directions so every item in an overlapping group is excluded.
+        overlaps_before = latest_end is not None and start < latest_end
+        overlaps_after = following is not None and following[0] < end
+        latest_end = end if latest_end is None else max(latest_end, end)
+        if overlaps_before or overlaps_after:
+            flags.add("overlapping_workouts")
+            complete = False
+        else:
+            sessions.setdefault(local_day, []).append(_cardio_workout_item(workout, end - start, flags))
+    return sessions, complete
 
 
 def normalize(

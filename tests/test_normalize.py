@@ -1,8 +1,8 @@
-from datetime import date, timezone
+from datetime import date, datetime, timedelta, timezone
 import unittest
 from zoneinfo import ZoneInfo
 
-from health_analytics.normalize import normalize
+from health_analytics.normalize import _normalize_sessions, normalize
 
 
 FIRST = date(2026, 3, 7)
@@ -270,3 +270,59 @@ class NormalizeTests(unittest.TestCase):
         self.assertIsNone(workouts["items"][0]["effort_au"])
         self.assertEqual(workouts["items"][0]["peak_heart_rate_bpm"], 190.0)
         self.assertEqual(flags, ["invalid_workout_effort", "invalid_workout_heart_rate", "workouts_maybe_truncated"])
+
+    def test_strain_workout_intervals_use_local_dates_and_exclude_overlaps(self):
+        cutoff = datetime.fromisoformat("2026-03-08T10:00:00Z")
+        duplicate = {"start": "2026-03-08T07:00:00Z", "end": "2026-03-08T08:00:00Z", "duration_minutes": 60}
+        flags = set()
+        sessions, complete = _normalize_sessions([
+            {"start": "2026-03-08T08:00:00Z", "duration_minutes": 10},
+            duplicate,
+            {"start": "2026-03-08T02:00:00-06:00", "end": "2026-03-08T02:10:00-06:00", "duration_minutes": 10},
+            {"start": "2026-03-08T07:20:00Z", "duration_minutes": 15},
+            {**duplicate, "start": "2026-03-08T01:00:00-06:00"},
+            {"start": "2026-03-08T05:45:00Z", "duration_minutes": 15},
+            {"start": "2026-03-07T05:45:00Z", "duration_minutes": 15},
+            {"start": "2026-03-08T08:10:00Z", "duration_minutes": 20},
+        ], FIRST, DAY, DEVICE_ZONE, cutoff, flags)
+        self.assertFalse(complete)
+        self.assertEqual({day: [item["duration_minutes"] for item in items] for day, items in sessions.items()},
+                         {FIRST: [15], DAY: [20]})
+        self.assertEqual(flags, {"duplicate_workout_interval", "invalid_workout_bounds", "overlapping_workouts"})
+
+    def test_strain_workout_invalid_intervals_make_completeness_unknown(self):
+        cutoff = datetime.fromisoformat("2026-03-08T10:00:00Z")
+        start = "2026-03-08T09:45:00Z"
+        for item, flag in (
+            ({"start": "2026-03-08T09:45:00"}, "invalid_workout_date"),
+            ({"start": start, "end": None, "duration_minutes": 15}, "invalid_workout_bounds"),
+            ({"start": start, "end": start, "duration_minutes": 15}, "invalid_workout_bounds"),
+            ({"start": start, "duration_minutes": 16}, "invalid_workout_bounds"),
+        ):
+            with self.subTest(item=item):
+                flags = set()
+                self.assertEqual(_normalize_sessions([item], FIRST, DAY, DEVICE_ZONE, cutoff, flags), ({}, False))
+                self.assertIn(flag, flags)
+
+    def test_strain_workout_caps_and_reported_counts(self):
+        first_start = datetime.fromisoformat(DAY_BUCKET["start"])
+        cutoff = datetime.fromisoformat(DAY_BUCKET["end"])
+        workouts = [
+            {"start": (first_start + timedelta(minutes=index)).isoformat(), "duration_minutes": 1}
+            for index in range(201)
+        ]
+        conduit = {"limit": 200, "maybe_truncated": False}
+        for count, options, expected, flag in (
+            (59, {"total": 60}, 59, "workouts_truncated"),
+            (59, {"total": False}, 59, "invalid_workouts_count"),
+            (60, {"total": 60}, 60, "workouts_maybe_truncated"),
+            (61, {}, 60, "workouts_truncated"),
+            (200, conduit, 200, None),
+            (201, conduit, 200, "workouts_truncated"),
+        ):
+            with self.subTest(count=count, options=options):
+                flags = set()
+                sessions, complete = _normalize_sessions(workouts[:count], FIRST, DAY, DEVICE_ZONE, cutoff, flags, **options)
+                self.assertEqual(len(sessions[DAY]), expected)
+                self.assertEqual(complete, flag is None)
+                self.assertEqual(flags, {flag} if flag else set())

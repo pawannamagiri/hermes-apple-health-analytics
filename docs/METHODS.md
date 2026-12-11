@@ -1,4 +1,4 @@
-# Methods and limitations · algorithm 0.1.0
+# Methods and limitations · algorithm 0.2.0
 
 These are descriptive estimates for adults. All weights, stability floors, fallback values, windows and coverage thresholds below are engineering decisions. The references support the choice of signals or describe their limitations. They do not validate this score scale. No diagnostic thresholds, population percentiles, medication guidance or training prescriptions are implied.
 
@@ -29,7 +29,7 @@ The following numerical limits are input sanity checks on the connector's wire u
 | Active energy | kcal | [0, 30000] |
 | Steps | steps | [0, 250000] |
 
-The workout list is limited to the newest 60 upstream. A missing list has unknown count. A returned empty list has count zero. The plugin keeps a small vocabulary of activity types to avoid forwarding arbitrary text. Unrecognized types can still contribute measured duration and effort. Prefer recorded effort over estimated effort when both are present.
+Hermes Mobile returns at most 60 workouts. A missing list has unknown count. A returned empty list has count zero. The plugin keeps a small vocabulary of activity types to avoid forwarding arbitrary text. Unrecognized types can still contribute measured duration and effort. Prefer recorded effort over estimated effort when both are present.
 
 ### Alternative source for synced profiles
 
@@ -68,7 +68,29 @@ Use exercise minutes when scoreable, with active kcal as a separate fallback. Av
 
 Compare the mean on observed days in the latest seven days, including the target, with the preceding 21. Counts matter because missing rest days can inflate means. This is an activity-volume comparison. It cannot establish cardiovascular load, strength stimulus, acute injury risk or exercise tolerance.
 
-Workout effort uses available 1–10 effort and duration in minutes. Their product has arbitrary units, inspired by [session RPE](https://pubmed.ncbi.nlm.nih.gov/11708692/). [Apple effort](https://www.apple.com/newsroom/2024/09/watchos-11-is-available-today/) can be estimated automatically or edited. The product has no established equivalence to a calibrated RPE interview or Apple's training load. Workout mean and peak heart rate cannot recover minutes spent in zones. A measured peak is a poor substitute for personal maximum. [TRIMP and zone methods](https://pmc.ncbi.nlm.nih.gov/articles/PMC6135970/) need inputs beyond the available summaries. Strength work may produce substantial fatigue at modest heart rates.
+Workout effort uses available 1–10 effort and duration in minutes. Their product has arbitrary units, inspired by [session RPE](https://pubmed.ncbi.nlm.nih.gov/11708692/). [Apple effort](https://www.apple.com/newsroom/2024/09/watchos-11-is-available-today/) can be estimated automatically or edited. The product has no established equivalence to a calibrated RPE interview or Apple's training load.
+
+### Optional cardiovascular load from recorded workouts
+
+With an explicit personal maximum heart rate M, a strain query also reads workouts and resting heart rate. The activity percentile keeps the same definition. Use a reliable maximum appropriate to the exercise. The tool accepts 60–250 bpm as a technical range. A session peak is only a consistency check. The tool never derives M from peaks or age.
+
+For target date D, set R to the median of at least 14 valid daily resting heart rates from D−28 through D−1. Use this one reference for the whole comparison, so equal workouts receive equal estimates. This retrospective calculation can differ from a score computed on an earlier day with a different reference. The [published protocol](https://journals.physiology.org/doi/full/10.1152/japplphysiol.00482.2003) measured resting heart rate lying down before rising and maximum heart rate during a maximal exercise test. Using a median of device estimates such as [Apple's background measurements](https://support.apple.com/en-us/105002) is an adaptation.
+
+For a workout lasting t minutes with mean heart rate H, calculate the fraction of heart rate reserve x = (H − R) / (M − R). Require t > 0 and R < H ≤ M. The peak is optional. A malformed peak or one outside [H, M] invalidates the estimate. No clipping or substitution is applied.
+
+Use the supplied active duration, which can be shorter than the elapsed time because of pauses. When both timestamps exist, allow up to 30 seconds of excess duration for rounding to the nearest minute. When the end is absent, infer it from the start and duration for overlap and cutoff checks. The tool excludes overlapping sessions from the calculation and flags incomplete lists. Mobile lists of exactly 60 items may be truncated. Conduit can return up to 200 workouts and indicates truncation explicitly.
+
+| Option | Calculation | Unit |
+|---|---|---|
+| No curve | t × x | Heart rate reserve minutes |
+| `banister_male` | t × x × 0.64 × exp(1.92 × x) | Arbitrary units |
+| `banister_female` | t × x × 0.86 × exp(1.67 × x) | Arbitrary units |
+
+The first measure is a descriptive intensity-weighted duration. The other two use the published [Banister training impulse equations](https://journals.physiology.org/doi/full/10.1152/japplphysiol.00482.2003). Their names refer to the original population coefficients. A curve is an explicit analysis choice. Its suitability for an individual is uncertain. Never compare outputs across curves or mix them with effort × minutes. For a synthetic 30-minute workout with R = 60, H = 125 and M = 190 bpm, x = 0.5. The three estimates are 15 reserve minutes, 25.0723 AU and 29.7321 AU, respectively.
+
+Assign sessions to their local start date. Compare the sum for D−6 through D with the sum for D−27 through D−7 divided by three. The difference is recent minus previous weekly load. A partial day stays partial. Empty periods and periods containing an unscorable session have no total. Truncated or ambiguous lists can hide sessions or double count work, so the tool suppresses aggregate loads in those cases. Even an apparently complete list describes only recorded sessions. It cannot establish whether a day without workouts was a rest day.
+
+Two sessions with the same duration and mean heart rate receive identical estimates even if one had repeated intervals. Summary data cannot recover [time in heart rate zones](https://pmc.ncbi.nlm.nih.gov/articles/PMC6135970/) or verify continuous sensor coverage. Strength work can produce substantial muscular fatigue at modest heart rates. These results cannot establish a safe training dose or recovery time.
 
 ## History
 

@@ -1,6 +1,6 @@
 ---
 name: analytics
-description: Use health_analytics for personal sleep scores, sleep need and debt, recovery, strain, workout effort, Apple Health trends, and exercise–sleep patterns.
+description: Use health_analytics for personal sleep scores, sleep need and debt, recovery, strain, cardiovascular training load, TRIMP, workout effort, Apple Health trends, and exercise–sleep patterns.
 ---
 
 Use this skill only for a user's own requested health analysis in a private context. The profile uses either the official Hermes Mobile connector (default) or explicitly selected Conduit summaries. Both require the relevant Health categories shared with that profile. Respect device and platform permissions. Never switch sources, inspect storage, request write access or route around an unavailable tool.
@@ -10,6 +10,8 @@ Call `health_analytics` directly. Choose one `kind` and the minimum scope.
 - `sleep` returns sleep ending on `date`, its score, timing consistency, target and seven-night gross shortfall. For last night use the local wake date. Set `target_hours` (4–12) only for a user-specified target.
 - `recovery` compares daily HRV and resting heart rate with prior readings. Sleep is context. An optional `target_hours` affects that context only.
 - `strain` compares measured exercise minutes or active energy with prior days. Check which metric was selected. A day in progress is incomplete.
+- For cardiovascular load, use `strain` with the user's explicitly supplied personal `max_hr_bpm` (integer 60–250). This adds workout and resting heart rate reads. Never guess a maximum from age, a workout peak or an example. If unknown, offer the volume comparison or ask for the reference. Only include `trimp_curve` when the user selects `banister_male` or `banister_female`. Never infer a curve. Without a curve, report reserve-weighted minutes. With a curve, report Banister TRIMP in arbitrary units.
+- Keep `data.cardio_load` separate from the activity percentile. Check session counts, missing inputs and the resting reference. Compare seven days of recorded workouts with the prior three weeks' weekly average. Label a partial period through its cutoff. For seven closed days, end yesterday or on the last fully synced day. Null does not mean rest. Avoid combining units or curves or inferring zone minutes, muscular work or injury risk.
 - `workouts` returns sessions starting on the requested date. Distinguish recorded and estimated effort, duration and heart rate from effort × minutes.
 - `trend` requires one `metric` from sleep, heart_rate_variability, resting_heart_rate, respiratory_rate, wrist_temperature, vo2_max, exercise_minutes, active_energy or steps. Use `series: true` only if daily points are needed.
 - `patterns` compares weekday and weekend sleep and pairs activity with the following sleep duration and efficiency. A correlation describes an association only.

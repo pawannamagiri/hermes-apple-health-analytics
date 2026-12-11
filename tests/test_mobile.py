@@ -3,7 +3,7 @@ import json
 import sys
 import unittest
 from copy import deepcopy
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -350,6 +350,79 @@ class MobileTests(unittest.TestCase):
                     calculate.assert_not_called()
                     self.assertIsNone(result["data"])
 
+    def test_strain_cardio_load_keeps_volume_score_and_scopes_summary(self):
+        volume = ["exercise_minutes", "active_energy"]
+        cardio = ["resting_heart_rate", "workouts"]
+        ctx = Connector(device([*volume, *cardio, "steps"]))
+        starts = [NOW.replace(hour=0) - timedelta(days=offset) for offset in range(14, -1, -1)]
+        payload = {
+            "buckets": [
+                {"start": start.isoformat(), "end": end.isoformat()}
+                for start, end in zip(starts, [*starts[1:], NOW])
+            ],
+            "metrics": {
+                "exercise_minutes": {"unit": "min", "series": [20] * 14 + [40]},
+                "resting_heart_rate": {"unit": "bpm", "series": [60] * 14 + [90]},
+                "steps": "private-sample",
+            },
+            "workouts": [{
+                "start": "2026-03-09T15:30:00Z", "end": "2026-03-09T16:00:00Z",
+                "activity_type": "running", "duration_minutes": 30,
+                "statistics": {"heart_rate_bpm": {"average": 125}}, "source": "private-sample",
+            }],
+        }
+        ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
+
+        default = self.run_tool(ctx, kind="strain", timezone="UTC")
+        self.assertEqual(ctx.saved_query["metrics"], volume)
+        self.assertEqual(default["data"]["score"], 100)
+        self.assertNotIn("cardio_load", default["data"])
+
+        opted_in = self.run_tool(ctx, kind="strain", timezone="UTC", max_hr_bpm=190)
+        self.assertEqual(ctx.saved_query, {
+            "metrics": [*volume, *cardio], "interval": "day",
+            "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
+        })
+        self.assertEqual(opted_in["status"], "ok", opted_in)
+        self.assertEqual(opted_in["algorithm_version"], "0.2.0")
+        self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
+        self.assertEqual(opted_in["missing_categories"], [])
+        self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])
+        load = opted_in["data"].pop("cardio_load")
+        self.assertEqual(opted_in["data"], default["data"])
+        self.assertEqual((load["method"], load["total"]), ("hrr_minutes", 15))
+        self.assertEqual(load["reference"]["resting_heart_rate_bpm"], 60)
+
+    def test_strain_cardio_load_ignores_ungranted_workouts(self):
+        ctx = Connector(device(["resting_heart_rate"]))
+        ctx.change_receipt = lambda receipt: receipt["result"].update(data={"workouts": "private-sample"})
+        result = self.run_tool(ctx, kind="strain", timezone="UTC", max_hr_bpm=60)
+        self.assertEqual(ctx.saved_query["metrics"], ["resting_heart_rate"])
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["missing_categories"], ["exercise_minutes", "active_energy", "workouts"])
+        self.assertEqual(result["quality_flags"], [])
+        self.assertIsNone(result["data"]["score"])
+        self.assertEqual(result["data"]["cardio_load"]["reason"], "workouts_unknown")
+
+    def test_strain_cardio_load_limits_workouts_to_verified_cutoff(self):
+        ctx = Connector(device(["workouts"]))
+        payload = {
+            "end": "2026-03-09T16:00:01Z",
+            "metrics": "private-sample",
+            "workouts": [
+                {"start": "2026-03-09T15:00:00Z", "duration_minutes": 15},
+                {"start": "2026-03-09T15:30:00Z", "end": "2026-03-09T16:00:01Z", "duration_minutes": 30},
+            ],
+        }
+        ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
+        result = self.run_tool(ctx, kind="strain", timezone="UTC", max_hr_bpm=250)
+        self.assertEqual(ctx.saved_query["metrics"], ["workouts"])
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["quality_flags"], ["invalid_workout_bounds"])
+        load = result["data"]["cardio_load"]
+        self.assertEqual(load["reason"], "workouts_incomplete")
+        self.assertEqual([item["duration_minutes"] for item in load["items"]], [15])
+
     def test_rejects_invalid_arguments_before_dispatch(self):
         invalid = (
             {"kind": []}, {"kind": "trend"}, {"kind": "trend", "metric": "workouts"},
@@ -357,6 +430,9 @@ class MobileTests(unittest.TestCase):
             {"kind": "patterns", "series": True}, {"kind": "patterns", "days": True},
             {"kind": "patterns", "days": 91}, {"kind": "recovery", "target_hours": float("nan")},
             {"kind": "strain", "target_hours": 8}, {"kind": "workouts", "days": 7},
+            {"kind": "recovery", "max_hr_bpm": 190}, {"kind": "strain", "trimp_curve": "banister_male"},
+            *({"kind": "strain", "max_hr_bpm": maximum} for maximum in (True, 190.0, "190", None, 59, 251)),
+            *({"kind": "strain", "max_hr_bpm": 190, "trimp_curve": curve} for curve in (True, None, [], "automatic")),
             {"kind": "workouts", "date": "20260309"}, {"kind": "workouts", "timezone": "Unknown/Zone"},
             {"kind": "workouts", "request_id": "private-error"}, {"kind": "workouts", "unknown": "private-error"},
         )

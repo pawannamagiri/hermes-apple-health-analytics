@@ -2,10 +2,12 @@ import json
 import unittest
 from copy import deepcopy
 from datetime import UTC, date, datetime, timedelta
+from math import exp
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from health_analytics.conduit import apply_conduit
-from health_analytics.mobile import AnalyticsError
+from health_analytics.mobile import AnalyticsError, health_analytics
 
 
 NOW = datetime(2026, 3, 9, 2, tzinfo=UTC)
@@ -36,6 +38,9 @@ class Conduit:
 
     def has_plugin(self, plugin):
         return plugin == "conduit_push" and self.enabled
+
+    def get_config(self, key, default=None):
+        return "conduit" if key == "source" else default
 
     def in_delegated_child(self, *, include_subprocesses):
         assert include_subprocesses is True
@@ -132,7 +137,7 @@ class ConduitTests(unittest.TestCase):
         self.assertGreater(result["data"]["score"], 50)
 
     def test_strain_validates_wire_units_and_preserves_measured_zero(self):
-        ctx = Conduit(device("activity"))
+        ctx = Conduit(device("activity", "heart", "workouts"))
         ctx.responses["daily"] = {
             "units": {"exercise_time": "min", "active_energy": "kJ"},
             "days": [
@@ -144,7 +149,66 @@ class ConduitTests(unittest.TestCase):
         self.assert_actions(ctx, "overview", "daily", "overview")
         self.assertEqual(ctx.calls[1][2]["metrics"], ["exercise_time", "active_energy"])
         self.assertEqual(result["data"]["score"], 0)
+        self.assertNotIn("cardio_load", result["data"])
         self.assertIn("invalid_metric_unit", result["quality_flags"])
+
+    def test_strain_cardio_load_reads_only_shared_summaries_without_activity_access(self):
+        ctx = Conduit(device("heart", "workouts", "vitals"))
+        ctx.responses["daily"] = {
+            "units": {"resting_heart_rate": "count/min"},
+            "days": [
+                {"date": (DAY - timedelta(days=offset)).isoformat(), "resting_heart_rate": {"avg": 60},
+                 "exercise_time": 20, "heart_rate": "private source"}
+                for offset in range(1, 15)
+            ],
+        }
+        ctx.responses["workouts"] = {"workouts": [
+            {"start": "2026-03-02T02:00:00Z", "duration_min": 20, "avg_heart_rate": 125},
+            {"start": "2026-03-08T19:30:00-05:00", "end": "2026-03-08T20:00:00-05:00",
+             "duration_min": 30, "avg_heart_rate": 125, "activity": "cycling", "source": "private source"},
+        ]}
+        result = self.apply(ctx, "strain", max_hr_bpm=190, trimp_curve="banister_female")
+        self.assert_actions(ctx, "overview", "daily", "workouts", "overview")
+        dates = {"device": DEVICE_ID, "from": "2026-02-08", "to": "2026-03-08"}
+        self.assertEqual(ctx.calls[1][2], {"action": "daily", "metrics": ["resting_heart_rate"], **dates})
+        self.assertEqual(ctx.calls[2][2], {"action": "workouts", **dates})
+        self.assertEqual(result["provenance"]["metrics"], ["resting_heart_rate", "workouts"])
+        self.assertEqual(result["missing_categories"], ["exercise_minutes", "active_energy"])
+        self.assertEqual(result["quality_flags"], ["incomplete_day"])
+        self.assertIsNone(result["data"]["score"])
+        load = result["data"]["cardio_load"]
+        self.assertEqual(load["method"], "banister_female")
+        self.assertEqual(load["total"], round(15 * 0.86 * exp(1.67 / 2), 4))
+        self.assertEqual(load["comparison_7d_vs_prior_21d"]["prior_21d"]["session_n"], 1)
+
+    def test_strain_cardio_load_flags_incomplete_workout_responses(self):
+        for response, reason, flag in (
+            ({"workouts": [], "truncated": True}, "workouts_incomplete", "workouts_truncated"),
+            ({"workouts": [], "truncated": 1}, "workouts_incomplete", "invalid_workouts_truncation"),
+            ({"workouts": {}}, "workouts_unknown", "invalid_workouts"),
+        ):
+            with self.subTest(response=response):
+                ctx = Conduit(device("workouts"))
+                ctx.responses["workouts"] = response
+                result = self.apply(ctx, "strain", max_hr_bpm=190)
+                self.assert_actions(ctx, "overview", "workouts", "overview")
+                self.assertIn(flag, result["quality_flags"])
+                self.assertEqual(result["data"]["cardio_load"]["reason"], reason)
+                self.assertIsNone(result["data"]["cardio_load"]["total"])
+
+    def test_conduit_strain_validates_opt_in_before_dispatch_and_rechecks_access(self):
+        ctx = Conduit(device("activity", "workouts"))
+        with patch("health_analytics.mobile._now", return_value=NOW):
+            for options in ({"max_hr_bpm": True}, {"trimp_curve": "banister_female"}):
+                result = json.loads(health_analytics(ctx, {"kind": "strain", **options}, session_id=SESSION))
+                self.assertEqual(result["code"], "invalid_arguments")
+        self.assert_actions(ctx)
+
+        ctx.responses.update(daily={"units": {}, "days": []}, workouts={"workouts": []})
+        ctx.after = {"ok": True, "devices": [device("activity")]}
+        with self.assertRaisesRegex(AnalyticsError, "access_changed"):
+            self.apply(ctx, "strain", max_hr_bpm=190)
+        self.assert_actions(ctx, "overview", "daily", "workouts", "overview")
 
     def test_histories_keep_unsynced_dates_missing_and_request_only_shared_metrics(self):
         stale = "2026-03-07T12:00:00Z (1 days ago)"

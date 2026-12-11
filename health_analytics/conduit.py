@@ -8,10 +8,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .history import history
 from .mobile import (
-    DAY, HISTORY_KINDS, KIND_METRICS, LOOKBACK, OBSERVATION_CLOCK_SKEW, AnalyticsError, _midnight,
+    DAY, HISTORY_KINDS, LOOKBACK, OBSERVATION_CLOCK_SKEW, AnalyticsError,
+    _daily_analytics, _midnight, _wanted_metrics,
 )
-from .normalize import _SERIES, _normalize_workouts, _number, _sleep_stages, _timestamp
-from .scores import daily
+from .normalize import _SERIES, _normalize_sessions, _normalize_workouts, _number, _sleep_stages, _timestamp
 
 
 # Analytics metric: (Conduit category, action, field, wire unit)
@@ -28,6 +28,7 @@ _METRICS = {
     "wrist_temperature": ("vitals", "daily", "wrist_temperature", "degC"),
 }
 _TOTALS = {"exercise_minutes", "active_energy", "steps"}
+_WORKOUT_LIMIT = 200
 
 
 def _authorize(ctx, session_id):
@@ -170,6 +171,16 @@ def _sleep_rows(response, query, rows, flags):
             rows.setdefault(day, {}).update(measured)
 
 
+def _workout_summary(entry):
+    heart_rate = {"average": entry.get("avg_heart_rate"), "maximum": entry.get("max_heart_rate")}
+    return {
+        "start": entry["start"], "activity_type": entry.get("activity"),
+        "duration_minutes": entry.get("duration_min"),
+        "effort_score": entry.get("effort_score"), "estimated_effort_score": entry.get("estimated_effort_score"),
+        "statistics": {"heart_rate_bpm": heart_rate},
+    }
+
+
 def _workouts(response, day, zone, cutoff, observed):
     entries = response.get("workouts")
     if not isinstance(entries, list) or type(response.get("truncated", False)) is not bool:
@@ -182,13 +193,7 @@ def _workouts(response, day, zone, cutoff, observed):
             raise AnalyticsError("invalid_response")
         if entry["start"][:10] != day.isoformat() or start.astimezone(zone).date() != day:
             raise AnalyticsError("request_mismatch", "unavailable")
-        heart_rate = {"average": entry.get("avg_heart_rate"), "maximum": entry.get("max_heart_rate")}
-        adapted.append({
-            "start": entry["start"], "activity_type": entry.get("activity"),
-            "duration_minutes": entry.get("duration_min"),
-            "effort_score": entry.get("effort_score"), "estimated_effort_score": entry.get("estimated_effort_score"),
-            "statistics": {"heart_rate_bpm": heart_rate},
-        })
+        adapted.append(_workout_summary(entry))
     result = _normalize_workouts(adapted, None, cutoff, day, zone)
     flags = set(result["flags"]) - {"workouts_maybe_truncated"}
     if response.get("truncated"):
@@ -204,7 +209,7 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
         raise AnalyticsError("invalid_arguments")
     _authorize(ctx, session_id)
     kind = args["kind"]
-    wanted = (args["metric"],) if kind == "trend" else KIND_METRICS[kind]
+    wanted = _wanted_metrics(args)
     envelope["missing_categories"] = list(wanted)
     overview = _dispatch(ctx, session_id, {"action": "overview"})
     device, metrics = _select(overview, args.get("device_id"), wanted)
@@ -253,6 +258,7 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
         raise AnalyticsError("date_not_synced", "unavailable")
 
     rows, data = {}, None
+    sessions, complete = None, False
     dates = {"from": first.isoformat(), "to": min(day, sync_day).isoformat()}
     for action in ("daily", "sleep", "workouts"):
         requested = [metric for metric in metrics if _METRICS[metric][1] == action]
@@ -272,9 +278,15 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
             _daily_rows(response, query, requested, rows, flags)
         elif action == "sleep":
             _sleep_rows(response, query, rows, flags)
-        else:
+        elif kind == "workouts":
             data = _workouts(response, day, device_zone, cutoff, observed)
             flags.update(data["flags"])
+        else:
+            sessions, complete = _normalize_sessions(
+                response.get("workouts"), first, day, device_zone, cutoff, flags,
+                limit=_WORKOUT_LIMIT, truncated=response.get("truncated", False),
+                maybe_truncated=False, adapt=_workout_summary,
+            )
 
     # Conduit resolves which profile it reads on every call.
     current, current_metrics = _select(_dispatch(ctx, session_id, {"action": "overview"}), args.get("device_id"), wanted)
@@ -287,6 +299,6 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     if kind in HISTORY_KINDS:
         data = history(kind, rows, day, args.get("days", 28), args.get("metric"), args.get("series", False))
     elif kind != "workouts":
-        data = daily(kind, rows, day, target_hours=args.get("target_hours"))
+        data = _daily_analytics(args, rows, day, sessions=sessions, complete=complete)
     envelope["provenance"]["metrics"] = metrics
     envelope.update(status="ok", data=data, quality_flags=sorted(flags))

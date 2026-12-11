@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "0.1.0"
+ALGORITHM_VERSION = "0.2.0"
 DAY = timedelta(days=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
 OBSERVATION_CLOCK_SKEW = timedelta(minutes=5)
@@ -27,6 +27,7 @@ KIND_METRICS = {
 }
 LOOKBACK = {"sleep": 34, "recovery": 28, "strain": 28, "workouts": 0}
 HISTORY_KINDS = {"trend", "patterns"}
+TRIMP_CURVES = ("banister_male", "banister_female")
 TERMINAL_CODES = {
     "failed": "request_failed",
     "unavailable": "request_unavailable",
@@ -54,6 +55,14 @@ TOOL_SCHEMA = {
             "metric": {"type": "string", "enum": list(TREND_METRICS), "description": "Required for trend."},
             "series": {"type": "boolean", "description": "Include daily points for trend."},
             "target_hours": {"type": "number", "minimum": 4, "maximum": 12, "description": "Sleep or recovery only."},
+            "max_hr_bpm": {
+                "type": "integer", "minimum": 60, "maximum": 250,
+                "description": "Strain only. Opt in to cardio load using the user's explicitly supplied personal maximum heart rate in bpm. Never guess.",
+            },
+            "trimp_curve": {
+                "type": "string", "enum": list(TRIMP_CURVES),
+                "description": "Optional Banister TRIMP curve for strain with max_hr_bpm. Use only when explicitly selected.",
+            },
             "device_id": {"type": "string", "minLength": 1, "maxLength": 128},
             "request_id": {"type": "string", "description": "Pending Mobile request UUID from health_analytics."},
         },
@@ -119,6 +128,12 @@ def _validate(args):
         target = args["target_hours"]
         if kind not in {"sleep", "recovery"} or type(target) not in (int, float) or not 4 <= target <= 12:
             raise AnalyticsError("invalid_arguments")
+    if "max_hr_bpm" in args:
+        maximum = args["max_hr_bpm"]
+        if kind != "strain" or type(maximum) is not int or not 60 <= maximum <= 250:
+            raise AnalyticsError("invalid_arguments")
+    if "trimp_curve" in args and ("max_hr_bpm" not in args or args["trimp_curve"] not in TRIMP_CURVES):
+        raise AnalyticsError("invalid_arguments")
     if "device_id" in args:
         device = args["device_id"]
         if not isinstance(device, str) or not 1 <= len(device) <= 128 or not device.strip() or not device.isprintable():
@@ -267,10 +282,37 @@ def _result_payload(receipt, start, end, received_at, zone):
     return payload, observed
 
 
-def _analytics(args, payload, metrics, first, day, zone):
+def _wanted_metrics(args):
+    kind = args["kind"]
+    if kind == "trend":
+        return (args["metric"],)
+    if "max_hr_bpm" in args:
+        return (*KIND_METRICS[kind], "resting_heart_rate", "workouts")
+    return KIND_METRICS[kind]
+
+
+def _daily_analytics(args, rows, day, *, sessions=None, complete=False):
+    from .scores import daily
+
+    data = daily(args["kind"], rows, day, target_hours=args.get("target_hours"))
+    if "max_hr_bpm" in args:
+        from .load import cardio_load
+
+        data["cardio_load"] = cardio_load(
+            rows, sessions, day, args["max_hr_bpm"], args.get("trimp_curve"), complete=complete,
+        )
+    return data
+
+
+def _analytics(args, payload, metrics, first, day, zone, cutoff):
     from .normalize import normalize
 
-    rows, workouts, flags = normalize(payload, metrics, first, day, zone)
+    opted_in = "max_hr_bpm" in args
+    daily_metrics = [metric for metric in metrics if metric != "workouts"] if opted_in else metrics
+    if opted_in and not daily_metrics:
+        rows, workouts, flags = {}, {}, []
+    else:
+        rows, workouts, flags = normalize(payload, daily_metrics, first, day, zone)
     kind = args["kind"]
     if kind == "workouts":
         return workouts, flags
@@ -278,9 +320,23 @@ def _analytics(args, payload, metrics, first, day, zone):
         from .history import history
 
         return history(kind, rows, day, args.get("days", 28), args.get("metric"), args.get("series", False)), flags
-    from .scores import daily
+    sessions, complete = None, False
+    if opted_in and "workouts" in metrics:
+        from .normalize import _normalize_sessions, _summary_zone, _timestamp
 
-    return daily(kind, rows, day, target_hours=args.get("target_hours")), flags
+        quality = set(flags)
+        payload_end = _timestamp(payload["end"])
+        if payload_end is None:
+            quality.add("invalid_summary_end")
+        else:
+            session_zone = _summary_zone(payload.get("time_zone"), zone, first, day, quality)
+            sessions, complete = _normalize_sessions(
+                payload.get("workouts"), first, day, session_zone, min(cutoff, payload_end),
+                quality, total=payload.get("workouts_count"),
+            )
+        flags = sorted(quality)
+
+    return _daily_analytics(args, rows, day, sessions=sessions, complete=complete), flags
 
 
 def _apply(ctx, args, envelope, source, session_id):
@@ -299,7 +355,7 @@ def _apply(ctx, args, envelope, source, session_id):
     day = day or (today - DAY if kind in HISTORY_KINDS else today)
     if day > today:
         raise AnalyticsError("future_date")
-    wanted = (args["metric"],) if kind == "trend" else KIND_METRICS[kind]
+    wanted = _wanted_metrics(args)
     lookback = args.get("days", 28) - 1 if kind in HISTORY_KINDS else LOOKBACK[kind]
     try:
         first = day - timedelta(days=lookback)
@@ -374,7 +430,7 @@ def _apply(ctx, args, envelope, source, session_id):
     payload, observed = _result_payload(receipt, start, end, received_at, zone)
     if observed is not None:
         envelope["provenance"]["observed_at"] = observed.isoformat()
-    data, flags = _analytics(args, payload, metrics, first, day, zone)
+    data, flags = _analytics(args, payload, metrics, first, day, zone, end)
     if observed is None:
         flags = [*flags, "observation_time_unknown"]
     envelope.update(status="ok", data=data, quality_flags=flags)

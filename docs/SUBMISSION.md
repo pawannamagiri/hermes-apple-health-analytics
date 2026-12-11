@@ -14,12 +14,12 @@ name: hermes-health-analytics
 title: Hermes Health Analytics
 repo: https://github.com/OWNER/hermes-health-analytics
 sha: FULL_COMMIT_SHA
-description: "Read-only sleep, recovery and activity estimates, workout summaries and personal trends from Hermes Mobile or explicitly configured Conduit. Derived health data enters the model conversation. Requires Health sharing."
+description: "Sleep, recovery, activity and cardiovascular load estimates from Hermes Mobile or explicitly configured Conduit. Read-only. Derived health data enters the model conversation. Requires Health sharing."
 maintainer: OWNER
 tier: community
 category: tools
 requires_hermes: ">=0.23.6"
-version: "0.1.0"
+version: "0.2.0"
 docs_url: https://github.com/OWNER/hermes-health-analytics#readme
 platforms: []
 capabilities:

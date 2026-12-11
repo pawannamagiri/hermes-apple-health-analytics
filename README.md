@@ -50,7 +50,7 @@ Conduit requires a main conversation with a session ID. The plugin refuses deleg
 |---|---|---|
 | `sleep` | Sleep | Sleep score, target, stage durations when available, night timing consistency and seven-night gross shortfall |
 | `recovery` | Resting heart rate, HRV, sleep | Relative autonomic score, signal weights, baselines, differences and sleep context |
-| `strain` | Exercise minutes, active energy | Personal activity-volume rank and recent 7 vs preceding 21 days |
+| `strain` | Exercise minutes, active energy. With `max_hr_bpm`, also workouts and resting heart rate | Personal activity-volume rank, optional cardiovascular load by workout and a 7 vs 21 day comparison |
 | `workouts` | Workouts | Sessions starting that day, duration, mean/peak HR and effort × minutes when available |
 | `trend` | One metric | Distribution, coverage and change between first and last thirds, optional observed daily points |
 | `patterns` | Sleep, exercise minutes | Weekend vs weekday sleep, duration variability and associations with the next sleep duration and efficiency |
@@ -75,9 +75,25 @@ Each of these examples is a separate tool request.
 - `days` is for trend and patterns (7–90, default 28). Trend requires one `metric` from `sleep`, `exercise_minutes`, `active_energy`, `steps`, `heart_rate_variability`, `resting_heart_rate`, `respiratory_rate`, `vo2_max` or `wrist_temperature`. Only trend accepts `series: true`.
 - With multiple eligible devices, supply the intended `device_id` from `mobile_devices` or the configured Conduit overview. Results are never mixed across phones. Select an Apple Health device. Hermes Mobile also serves Android and does not certify the underlying measurement method.
 
+### Estimate cardiovascular training load
+
+For a user who knows their personal maximum heart rate, supply it on a strain request. The number below is synthetic. Use a maximum from a reliable assessment, never a peak from one workout or an age formula. Without a known maximum, omit this parameter and the plugin will read only activity volume.
+
+```json
+{"kind":"strain","date":"2026-01-31","max_hr_bpm":190}
+```
+
+The usual 0–100 activity percentile stays in `data.score`. The separate `data.cardio_load` estimate uses recorded workouts and the median resting heart rate from at least 14 of the prior 28 days. It reports each session on the selected date and compares the last seven days with the preceding three weeks on a per-week basis. The calculation uses workout summaries on either connector. It needs no detailed readings or Conduit update.
+
+- `max_hr_bpm` accepts a whole number from 60 to 250 on `strain` only. The default estimate is minutes weighted by the fraction of heart rate reserve used.
+- For a Banister training impulse estimate in arbitrary units, also specify `trimp_curve` as `banister_male` or `banister_female`. These select two published coefficient sets. Choose a curve explicitly and keep it consistent across comparisons. The plugin never infers one.
+- A missing or unreliable input can leave a session or group total null. Check the coverage and quality flags. Compare like units and references. Workout averages cannot establish time spent in heart rate zones or the muscular load of lifting.
+
+Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart rate reading and `items` holds the selected day's session estimates. Each `hrr_fraction` is a fraction from 0 to 1. The day's `total` and each session's `load` use the top-level `unit`. In `comparison_7d_vs_prior_21d`, each window reports `session_n`, `scored_n`, `total` in the same units and `per_week` in weekly units. Compare the `per_week` values using `delta`. The 21-day total covers three weeks.
+
 ## Read the contract
 
-Schema version 1 and algorithm version 0.1.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 0.2.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
 
 - `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
 - `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.
