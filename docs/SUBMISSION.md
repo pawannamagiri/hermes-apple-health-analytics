@@ -1,0 +1,36 @@
+# Release and catalog review
+
+The project owner publishes the standalone repository. No network publication or submission runs as part of installation, testing or CI.
+
+1. Review the source, MIT license, README and data handling disclosure. Run the tests in the README. Use synthetic inputs in issue reports, fixtures and recordings. Check the staged tree for identifiers, credentials, configuration, local caches and health records.
+2. Publish the reviewed tree to a public GitHub repository. Record the release version and the full commit from `git rev-parse HEAD`. Confirm a fresh checkout at that SHA passes `hermes plugins validate . --install-deps`. Review all warnings. Test an actual read with a consenting paired device in a private profile and confirm the returned dates, units and missing inputs against the phone.
+3. Copy the entry below to `plugin-catalog/hermes-health-analytics.yaml` in a fork of [NousResearch/hermes-agent](https://github.com/NousResearch/hermes-agent). Replace OWNER and FULL_COMMIT_SHA. Check the version, Hermes floor and capabilities against the pinned manifest. Open a one-file PR as the owner or major contributor, include the disclosure below, and wait for catalog CI and human review.
+4. The [Marketplace](https://hermesagent.com/marketplace) uses that catalog entry and the README at the reviewed commit. Each update needs a new pin and review. Recheck the [admission rules](https://github.com/NousResearch/hermes-agent/blob/main/plugin-catalog/README.md) and [submission guide](https://hermesagent.com/docs/developer-guide/plugins/catalog-submission) before submitting.
+
+## Catalog entry template
+
+```yaml
+name: hermes-health-analytics
+title: Hermes Health Analytics
+repo: https://github.com/OWNER/hermes-health-analytics
+sha: FULL_COMMIT_SHA
+description: "Read-only sleep, recovery and activity estimates, workout summaries and personal trends from Hermes Mobile or explicitly configured Conduit. Derived health data enters the model conversation. Requires Health sharing."
+maintainer: OWNER
+tier: community
+category: tools
+requires_hermes: ">=0.23.6"
+version: "0.1.0"
+docs_url: https://github.com/OWNER/hermes-health-analytics#readme
+platforms: []
+capabilities:
+  provides_tools: [health_analytics]
+  provides_hooks: []
+  provides_middleware: []
+  requires_env: []
+```
+
+## Suggested PR disclosure
+
+Hermes Health Analytics is a headless community plugin. It registers one tool and one bundled skill. It calculates deterministic, nonclinical estimates in memory. By default it reads the active profile's device permissions, requests relevant shared health categories and can retrieve a pending request through Hermes Mobile. A profile may explicitly select the Conduit tool instead. That path reads the device overview and selected daily, sleep or workout summaries from the existing Conduit sync. Each connector has independent consent and storage. The plugin never combines sources or writes Health records.
+
+The connector may send a wake request to its configured relay and keep its own request and result records. The analytics tool returns sensitive measurements, estimates and metadata to the Hermes session, where the model provider, history, logging and delivery settings apply. The plugin adds no network clients, persistence, credentials, shell commands, telemetry, background jobs, self-updates, UI or Python dependencies. The formulas are independent and have no clinical or WHOOP-equivalence validation.

@@ -1,0 +1,228 @@
+import json
+import unittest
+from copy import deepcopy
+from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
+
+from health_analytics.conduit import apply_conduit
+from health_analytics.mobile import AnalyticsError
+
+
+NOW = datetime(2026, 3, 9, 2, tzinfo=UTC)
+DAY = date(2026, 3, 8)
+SYNC = "2026-03-09T01:00:00Z"
+DEVICE_ID = "synthetic-device"
+DEVICE_NAME = "private device name"
+SESSION = "synthetic-session"
+ZONE = ZoneInfo("America/Chicago")
+
+
+def device(*categories, **changes):
+    return {
+        "id": DEVICE_ID, "name": DEVICE_NAME, "time_zone": ZONE.key,
+        "last_sync": f"{SYNC} (1 h ago)", "categories_shared": list(categories), **changes,
+    }
+
+
+class Conduit:
+    def __init__(self, *devices):
+        self.overview = {"ok": True, "devices": list(devices)}
+        self.calls = []
+        self.responses = {}
+        self.child = False
+        self.origin = ""
+        self.enabled = True
+        self.after = None
+
+    def has_plugin(self, plugin):
+        return plugin == "conduit_push" and self.enabled
+
+    def in_delegated_child(self, *, include_subprocesses):
+        assert include_subprocesses is True
+        return self.child
+
+    def fork_origin(self):
+        return self.origin
+
+    def dispatch_tool(self, name, query, *, session_id):
+        self.calls.append((name, session_id, deepcopy(query)))
+        action = query["action"]
+        selected = next((d for d in self.overview["devices"] if d["id"] == query.get("device")), None)
+        if action == "overview":
+            response = self.after if len(self.calls) > 1 and self.after is not None else self.overview
+        else:
+            response = {
+                "ok": True, "device": selected["name"],
+                "last_sync": selected["last_sync"].split()[0] + " (59 min ago)",
+                "from": query["from"], "to": query["to"], **self.responses[action],
+            }
+        return json.dumps(response)
+
+
+class ConduitTests(unittest.TestCase):
+    def apply(self, ctx, kind, *, day=None, now=NOW, zone=None, session=SESSION, **options):
+        envelope = {"provenance": {"source": "hermes_mobile_health_summary", "assumed_platform": "apple_health"}}
+        apply_conduit(ctx, {"kind": kind, **options}, envelope, zone, day, now, session)
+        raw = json.dumps(envelope, allow_nan=False)
+        for private in (DEVICE_ID, DEVICE_NAME, "private source"):
+            self.assertNotIn(private, raw)
+        return envelope
+
+    def assert_actions(self, ctx, *actions):
+        self.assertEqual([(name, session) for name, session, _ in ctx.calls], [("conduit_health", SESSION)] * len(actions))
+        self.assertEqual([query["action"] for _, _, query in ctx.calls], list(actions))
+
+    def test_live_session_and_matching_snapshot_required(self):
+        for key, value in (
+            ("child", True), ("child", None), ("origin", "forked-session"), ("origin", None), ("enabled", False),
+        ):
+            with self.subTest(key=key, value=value):
+                ctx = Conduit(device("sleep"))
+                setattr(ctx, key, value)
+                with self.assertRaises(AnalyticsError):
+                    self.apply(ctx, "sleep")
+                self.assert_actions(ctx)
+        ctx = Conduit(device("sleep"))
+        for options in ({"session": None}, {"session": "  "}, {"request_id": "pending-id"}):
+            with self.assertRaises(AnalyticsError):
+                self.apply(ctx, "sleep", **options)
+            self.assert_actions(ctx)
+
+    def test_sleep_uses_device_calendar_minutes_and_no_clock_consistency(self):
+        ctx = Conduit(device("sleep"), device("activity", id="activity-device"))
+        ctx.responses["sleep"] = {"unit": "min", "nights": [{
+            "night_ending": "2026-03-08", "asleep": 450, "in_bed": 480, "awake": 30,
+            "core": 300, "deep": 60, "rem": 90, "source": "private source",
+        }]}
+        result = self.apply(ctx, "sleep")
+        self.assert_actions(ctx, "overview", "sleep", "overview")
+        self.assertEqual(ctx.calls[1][2], {
+            "action": "sleep", "device": DEVICE_ID, "from": "2026-02-02", "to": "2026-03-08",
+        })
+        self.assertEqual(result["date"], DAY.isoformat())
+        self.assertEqual(result["range"]["timezone"], ZONE.key)
+        self.assertEqual(result["range"]["as_of"], "2026-03-08T20:00:00-05:00")
+        self.assertEqual(result["quality_flags"], ["incomplete_day"])
+        self.assertEqual(result["provenance"], {
+            "source": "conduit_health", "metrics": ["sleep"], "observed_at": "2026-03-09T01:00:00+00:00",
+            "assumed_platform": "apple_health",
+        })
+        self.assertEqual(result["data"]["components"]["sleep"]["value"], 7.5)
+        self.assertEqual(result["data"]["details"]["deep"], 1)
+        self.assertEqual(result["data"]["timing_consistency_14d"]["night_end"], {"median_change": None, "pair_n": 0})
+
+    def test_recovery_uses_explicit_device_and_one_daily_read_plus_sleep(self):
+        ctx = Conduit(device("heart", "sleep"), device("heart", id="another-device"))
+        ctx.responses = {
+            "daily": {
+                "units": {"heart_rate_variability": "ms", "resting_heart_rate": "count/min"},
+                "days": [
+                    {"date": (DAY - timedelta(days=i)).isoformat(), "resting_heart_rate": {"avg": 60 + (i > 0)},
+                     "heart_rate_variability": {"avg": 30, "min": 20, "max": 60}}
+                    for i in range(15)
+                ],
+            },
+            "sleep": {"unit": "min", "nights": [{"night_ending": DAY.isoformat(), "asleep": 420}]},
+        }
+        result = self.apply(ctx, "recovery", device_id=DEVICE_ID)
+        self.assert_actions(ctx, "overview", "daily", "sleep", "overview")
+        self.assertEqual(ctx.calls[1][2]["metrics"], ["heart_rate_variability", "resting_heart_rate"])
+        self.assertEqual(result["data"]["components"]["heart_rate_variability"]["value"], 30)
+        self.assertEqual(result["data"]["components"]["sleep"]["value"], 7)
+        self.assertGreater(result["data"]["score"], 50)
+
+    def test_strain_validates_wire_units_and_preserves_measured_zero(self):
+        ctx = Conduit(device("activity"))
+        ctx.responses["daily"] = {
+            "units": {"exercise_time": "min", "active_energy": "kJ"},
+            "days": [
+                {"date": (DAY - timedelta(days=i)).isoformat(), "exercise_time": 20 if i else 0, "active_energy": 100}
+                for i in range(15)
+            ],
+        }
+        result = self.apply(ctx, "strain")
+        self.assert_actions(ctx, "overview", "daily", "overview")
+        self.assertEqual(ctx.calls[1][2]["metrics"], ["exercise_time", "active_energy"])
+        self.assertEqual(result["data"]["score"], 0)
+        self.assertIn("invalid_metric_unit", result["quality_flags"])
+
+    def test_histories_keep_unsynced_dates_missing_and_request_only_shared_metrics(self):
+        stale = "2026-03-07T12:00:00Z (1 days ago)"
+        for kind, options in (("trend", {"metric": "exercise_minutes", "series": True}), ("patterns", {})):
+            with self.subTest(kind=kind):
+                ctx = Conduit(device("activity", last_sync=stale))
+                ctx.responses["daily"] = {
+                    "units": {"exercise_time": "min"}, "days": [{"date": "2026-03-07", "exercise_time": 0}],
+                }
+                result = self.apply(ctx, kind, day=DAY, days=7, **options)
+                self.assert_actions(ctx, "overview", "daily", "overview")
+                self.assertEqual(ctx.calls[1][2]["metrics"], ["exercise_time"])
+                self.assertEqual(ctx.calls[1][2]["to"], "2026-03-07")
+                self.assertEqual(result["quality_flags"], ["incomplete_day", "stale_sync"])
+                self.assertTrue(result["range"]["partial"])
+                if kind == "trend":
+                    self.assertEqual(result["data"]["coverage"], {"n": 1, "expected": 7, "missing": 6})
+                    self.assertEqual(result["data"]["series"], [{"date": "2026-03-07", "value": 0}])
+                else:
+                    self.assertEqual(result["missing_categories"], ["sleep"])
+        ctx = Conduit(device("sleep", last_sync=stale))
+        with self.assertRaisesRegex(AnalyticsError, "date_not_synced"):
+            self.apply(ctx, "sleep")
+        self.assert_actions(ctx, "overview")
+
+    def test_workouts_use_only_event_fields_and_propagate_truncation(self):
+        ctx = Conduit(device("workouts"))
+        ctx.responses["workouts"] = {"truncated": True, "workouts": [{
+            "start": "2026-03-08T16:00:00-05:00", "end": "2026-03-08T16:20:00-05:00",
+            "activity": "Cycling", "duration_min": 20, "avg_heart_rate": 130, "max_heart_rate": 160,
+            "workout_effort": 9, "source": "private source",
+        }]}
+        result = self.apply(ctx, "workouts")
+        self.assert_actions(ctx, "overview", "workouts", "overview")
+        self.assertEqual(result["data"], {
+            "count": 1, "truncated": True, "flags": ["workouts_truncated"],
+            "items": [{"activity_type": "cycling", "duration_minutes": 20, "mean_heart_rate_bpm": 130,
+                       "peak_heart_rate_bpm": 160, "effort_score": None, "effort_source": None, "effort_au": None}],
+        })
+
+    def test_denies_unshared_ambiguous_wrong_zone_and_cross_profile(self):
+        for devices, options, extra, code in (
+            ([device("heart")], {}, {}, "no_health_access"),
+            ([device("sleep")], {"device_id": DEVICE_NAME}, {}, "no_health_access"),
+            ([device("sleep"), device("sleep", id="other-device")], {}, {}, "ambiguous_device"),
+            ([device("sleep")], {"zone": ZoneInfo("UTC")}, {}, "time_zone_mismatch"),
+            ([device("sleep")], {}, {"owner": "private owner"}, "conduit_cross_profile"),
+            ([device("sleep")], {}, {"note": "Shares through the private owner profile."}, "conduit_cross_profile"),
+        ):
+            with self.subTest(code=code, extra=extra):
+                ctx = Conduit(*devices)
+                ctx.overview.update(extra)
+                with self.assertRaisesRegex(AnalyticsError, code) as raised:
+                    self.apply(ctx, "sleep", **options)
+                self.assertEqual(str(raised.exception), code)
+                self.assert_actions(ctx, "overview")
+
+    def test_denies_changed_or_mismatched_responses(self):
+        for change in (
+            {"device": "private other name"}, {"device_id": "other-device"}, {"to": "2026-03-07"},
+            {"last_sync": "2026-03-09T01:00:01Z (59 min ago)"},
+            {"nights": [{"night_ending": "2026-03-09", "asleep": 180}]},
+        ):
+            with self.subTest(change=change):
+                ctx = Conduit(device("sleep"))
+                ctx.responses["sleep"] = {"unit": "min", "nights": [], **change}
+                with self.assertRaisesRegex(AnalyticsError, "request_mismatch"):
+                    self.apply(ctx, "sleep")
+                self.assert_actions(ctx, "overview", "sleep")
+        for new_overview, code in (
+            ({"devices": [device("sleep")], "note": "Shared through the other profile."}, "conduit_cross_profile"),
+            ({"devices": [device("activity")]}, "no_health_access"),
+            ({"devices": [device("sleep", last_sync="2026-03-09T01:00:01Z")]}, "access_changed"),
+        ):
+            with self.subTest(code=code):
+                ctx = Conduit(device("sleep"))
+                ctx.responses["sleep"] = {"unit": "min", "nights": []}
+                ctx.after = {"ok": True, **new_overview}
+                with self.assertRaisesRegex(AnalyticsError, code):
+                    self.apply(ctx, "sleep")
+                self.assert_actions(ctx, "overview", "sleep", "overview")

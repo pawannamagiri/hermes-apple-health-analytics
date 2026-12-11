@@ -1,0 +1,415 @@
+"""Request and verify shared mobile health summaries through the connector."""
+
+import json
+import re
+from datetime import UTC, date, datetime, time, timedelta
+from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+
+CONNECTOR = "hermes-mobile-app-connector"
+SCHEMA_VERSION = 1
+ALGORITHM_VERSION = "0.1.0"
+DAY = timedelta(days=1)
+PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
+OBSERVATION_CLOCK_SKEW = timedelta(minutes=5)
+TREND_METRICS = (
+    "sleep", "exercise_minutes", "active_energy", "steps", "heart_rate_variability",
+    "resting_heart_rate", "respiratory_rate", "vo2_max", "wrist_temperature",
+)
+KIND_METRICS = {
+    "sleep": ("sleep",),
+    "recovery": ("sleep", "heart_rate_variability", "resting_heart_rate"),
+    "strain": ("exercise_minutes", "active_energy"),
+    "workouts": ("workouts",),
+    "trend": (),
+    "patterns": ("sleep", "exercise_minutes"),
+}
+LOOKBACK = {"sleep": 34, "recovery": 28, "strain": 28, "workouts": 0}
+HISTORY_KINDS = {"trend", "patterns"}
+TERMINAL_CODES = {
+    "failed": "request_failed",
+    "unavailable": "request_unavailable",
+    "expired": "request_expired",
+    "cancelled": "request_cancelled",
+}
+
+TOOL_SCHEMA = {
+    "name": "health_analytics",
+    "description": (
+        "Summarize shared health data from this profile's configured source using Apple Health assumptions. "
+        "For a pending Mobile result, retry with its request_id "
+        "and the same resolved date, timezone and options. "
+        "If the result reports time_zone_mismatch, start a new request with the phone's time zone."
+    ),
+    "parameters": {
+        "type": "object",
+        "required": ["kind"],
+        "additionalProperties": False,
+        "properties": {
+            "kind": {"type": "string", "enum": list(KIND_METRICS)},
+            "date": {"type": "string", "format": "date", "description": "Inclusive date. Mobile defaults to today, or yesterday for trend and patterns."},
+            "timezone": {"type": "string", "description": "IANA time zone. Mobile defaults to server local time."},
+            "days": {"type": "integer", "minimum": 7, "maximum": 90, "description": "Trend and patterns only. Defaults to 28."},
+            "metric": {"type": "string", "enum": list(TREND_METRICS), "description": "Required for trend."},
+            "series": {"type": "boolean", "description": "Include daily points for trend."},
+            "target_hours": {"type": "number", "minimum": 4, "maximum": 12, "description": "Sleep or recovery only."},
+            "device_id": {"type": "string", "minLength": 1, "maxLength": 128},
+            "request_id": {"type": "string", "description": "Pending Mobile request UUID from health_analytics."},
+        },
+    },
+}
+
+
+class AnalyticsError(ValueError):
+    def __init__(self, code, status="error"):
+        super().__init__(code)
+        self.code = code
+        self.status = status
+
+
+def _now():
+    return datetime.now(UTC)
+
+
+def _request_id(value):
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9a-f]{32}|[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value, re.ASCII | re.IGNORECASE
+    ):
+        return None
+    return UUID(value).hex
+
+
+def _instant(value):
+    if isinstance(value, str):
+        try:
+            instant = datetime.fromisoformat(value)
+            if instant.tzinfo is not None:
+                return instant.astimezone(UTC)
+        except (ValueError, OverflowError):
+            pass
+    return None
+
+
+def _midnight(day, zone):
+    midnight = datetime.combine(day, time.min, zone)
+    if zone is None:
+        # timestamp() resolves the server's offset at this date, including midnight gaps.
+        return datetime.fromtimestamp(midnight.timestamp(), UTC)
+    return midnight.astimezone(UTC)
+
+
+def _validate(args):
+    properties = TOOL_SCHEMA["parameters"]["properties"]
+    if not isinstance(args, dict) or args.keys() - properties.keys():
+        raise AnalyticsError("invalid_arguments")
+    kind = args.get("kind")
+    if not isinstance(kind, str) or kind not in KIND_METRICS:
+        raise AnalyticsError("invalid_arguments")
+    if kind == "trend":
+        if args.get("metric") not in TREND_METRICS or type(args.get("series", False)) is not bool:
+            raise AnalyticsError("invalid_arguments")
+    elif {"metric", "series"} & args.keys():
+        raise AnalyticsError("invalid_arguments")
+    if "days" in args:
+        days = args["days"]
+        if kind not in HISTORY_KINDS or type(days) is not int or not 7 <= days <= 90:
+            raise AnalyticsError("invalid_arguments")
+    if "target_hours" in args:
+        target = args["target_hours"]
+        if kind not in {"sleep", "recovery"} or type(target) not in (int, float) or not 4 <= target <= 12:
+            raise AnalyticsError("invalid_arguments")
+    if "device_id" in args:
+        device = args["device_id"]
+        if not isinstance(device, str) or not 1 <= len(device) <= 128 or not device.strip() or not device.isprintable():
+            raise AnalyticsError("invalid_arguments")
+    request_id = None
+    if "request_id" in args:
+        request_id = _request_id(args["request_id"])
+        if request_id is None:
+            raise AnalyticsError("invalid_arguments")
+
+    zone = day = None
+    try:
+        if "timezone" in args:
+            key = args["timezone"]
+            if not isinstance(key, str) or not 1 <= len(key) <= 255:
+                raise ValueError
+            zone = ZoneInfo(key)
+        if "date" in args:
+            day = date.fromisoformat(args["date"])
+            if day.isoformat() != args["date"]:
+                raise ValueError
+    except (TypeError, ValueError, ZoneInfoNotFoundError):
+        raise AnalyticsError("invalid_arguments") from None
+    return zone, day, request_id
+
+
+def _dispatch(ctx, name, args):
+    try:
+        response = ctx.dispatch_tool(name, args)
+        if isinstance(response, str):
+            response = json.loads(response)
+    except Exception:
+        raise AnalyticsError("connector_error") from None
+    if not isinstance(response, dict):
+        raise AnalyticsError("invalid_response")
+    return response
+
+
+def _access(snapshot):
+    if not isinstance(snapshot, dict):
+        raise AnalyticsError("invalid_response")
+    profile, devices = snapshot.get("profile"), snapshot.get("devices")
+    if not isinstance(profile, str) or not profile or not isinstance(devices, list):
+        raise AnalyticsError("invalid_response")
+    scopes = {}
+    for device in devices:
+        if not isinstance(device, dict):
+            raise AnalyticsError("invalid_response")
+        device_id, grants, scope = device.get("id"), device.get("grants"), device.get("scope")
+        if not isinstance(device_id, str) or not device_id or device_id in scopes or not isinstance(grants, list):
+            raise AnalyticsError("invalid_response")
+        metrics = scope.get("health_metrics") if isinstance(scope, dict) else None
+        if "health.read" not in grants:
+            scopes[device_id] = set()
+        elif not isinstance(metrics, list) or not all(isinstance(metric, str) for metric in metrics):
+            raise AnalyticsError("invalid_response")
+        else:
+            scopes[device_id] = set(metrics)
+    return profile, scopes
+
+
+def _result_end(receipt, request_id, profile, device_id, query, wanted, day_start, next_midnight, received_at):
+    status = receipt.get("status")
+    result_id = _request_id(receipt.get("id"))
+    if result_id is None:
+        code = TERMINAL_CODES.get(status) if isinstance(status, str) else None
+        if code or "error" in receipt:
+            raise AnalyticsError(code or "connector_error", "unavailable")
+        raise AnalyticsError("invalid_response")
+    if (
+        (request_id is not None and result_id != request_id)
+        or receipt.get("operation") != "health.summary"
+        or receipt.get("profile") != profile
+        or receipt.get("device_id") != device_id
+    ):
+        raise AnalyticsError("request_mismatch")
+
+    live_profile, scopes = _access(receipt.get("current_access"))
+    live_metrics = scopes.get(device_id, set())
+    if live_profile != profile or [metric for metric in wanted if metric in live_metrics] != query["metrics"]:
+        raise AnalyticsError("access_changed", "unavailable")
+
+    reported = receipt.get("arguments")
+    if (
+        not isinstance(reported, dict) or reported.keys() != query.keys()
+        or reported["metrics"] != query["metrics"] or reported["interval"] != "day"
+        or _instant(reported["start"]) != _instant(query["start"])
+    ):
+        raise AnalyticsError("request_mismatch")
+    end = _instant(reported["end"])
+    expected_end = _instant(query["end"])
+    if end is None or not day_start <= end <= expected_end or end <= _instant(query["start"]):
+        raise AnalyticsError("request_mismatch")
+    if end != expected_end:
+        if request_id is None:
+            raise AnalyticsError("request_mismatch")
+        created_at = receipt.get("created_at")
+        if type(created_at) not in (int, float) or not end.timestamp() <= created_at <= received_at.timestamp():
+            raise AnalyticsError("request_mismatch")
+        # Once the day closes, only a request created that day can have a partial cutoff.
+        if expected_end == next_midnight and created_at >= next_midnight.timestamp():
+            raise AnalyticsError("request_mismatch")
+    return end, result_id
+
+
+def _result_payload(receipt, start, end, received_at, zone):
+    result = receipt.get("result")
+    if receipt.get("status") != "succeeded" or not isinstance(result, dict) or result.get("status") != "succeeded":
+        raise AnalyticsError("invalid_response")
+    payload = result.get("data")
+    if not isinstance(payload, dict):
+        raise AnalyticsError("invalid_response")
+    if payload.get("interval", "day") != "day":
+        raise AnalyticsError("request_mismatch")
+    for field, expected in (("start", start), ("end", end)):
+        if field in payload:
+            actual = _instant(payload[field])
+            if actual is None:
+                raise AnalyticsError("invalid_response")
+            if abs(actual - expected) > PAYLOAD_TIME_TOLERANCE:
+                raise AnalyticsError("request_mismatch")
+
+    timestamp = result.get("observed_at")
+    observed = _instant(timestamp)
+    if timestamp is not None and observed is None:
+        raise AnalyticsError("invalid_response")
+    if observed is not None and (
+        end - observed > OBSERVATION_CLOCK_SKEW or observed - received_at > OBSERVATION_CLOCK_SKEW
+    ):
+        raise AnalyticsError("observation_time_out_of_range", "unavailable")
+
+    zone_name = payload.get("time_zone")
+    if isinstance(zone_name, str):
+        try:
+            device_zone = ZoneInfo(zone_name)
+        except (ValueError, ZoneInfoNotFoundError, OSError):
+            pass  # Normalization flags an invalid zone and uses the requested zone.
+        else:
+            if any(
+                bound.astimezone(device_zone).utcoffset() != bound.astimezone(zone).utcoffset()
+                for bound in (start, end)
+            ):
+                raise AnalyticsError("time_zone_mismatch", "unavailable")
+    if "end" not in payload:
+        payload = {**payload, "end": end.isoformat()}
+    return payload, observed
+
+
+def _analytics(args, payload, metrics, first, day, zone):
+    from .normalize import normalize
+
+    rows, workouts, flags = normalize(payload, metrics, first, day, zone)
+    kind = args["kind"]
+    if kind == "workouts":
+        return workouts, flags
+    if kind in HISTORY_KINDS:
+        from .history import history
+
+        return history(kind, rows, day, args.get("days", 28), args.get("metric"), args.get("series", False)), flags
+    from .scores import daily
+
+    return daily(kind, rows, day, target_hours=args.get("target_hours")), flags
+
+
+def _apply(ctx, args, envelope, source, session_id):
+    zone, day, request_id = _validate(args)
+    now = _now()
+    if source == "conduit":
+        if request_id is not None:
+            raise AnalyticsError("invalid_arguments")
+        from .conduit import apply_conduit
+
+        apply_conduit(ctx, args, envelope, zone, day, now, session_id)
+        return
+
+    today = now.astimezone(zone).date()
+    kind = args["kind"]
+    day = day or (today - DAY if kind in HISTORY_KINDS else today)
+    if day > today:
+        raise AnalyticsError("future_date")
+    wanted = (args["metric"],) if kind == "trend" else KIND_METRICS[kind]
+    lookback = args.get("days", 28) - 1 if kind in HISTORY_KINDS else LOOKBACK[kind]
+    try:
+        first = day - timedelta(days=lookback)
+        day_start = _midnight(day, zone)
+        next_midnight = _midnight(day + DAY, zone)
+        first_midnight = _midnight(first, zone)
+        sleep_start = _midnight(first - DAY, zone) if "sleep" in wanted else first_midnight
+    except (ValueError, OverflowError, OSError):
+        raise AnalyticsError("invalid_date") from None
+    cutoff = min(now.replace(microsecond=0), next_midnight)
+    if day_start >= next_midnight:
+        raise AnalyticsError("invalid_date")
+
+    date_range = {
+        "start_date": first.isoformat(),
+        "end_date": day.isoformat(),
+        "timezone": args.get("timezone", "server_local"),
+        "start": first_midnight.astimezone(zone).isoformat(),
+    }
+    envelope.update(date=day.isoformat(), range=date_range, missing_categories=list(wanted))
+
+    def set_end(end):
+        as_of = end.astimezone(zone).isoformat()
+        date_range.update(end=as_of, as_of=as_of, partial=end < next_midnight)
+
+    set_end(cutoff)
+    if not ctx.has_plugin(CONNECTOR):
+        raise AnalyticsError("connector_unavailable", "unavailable")
+
+    devices = _dispatch(ctx, "mobile_devices", {})
+    if "error" in devices:
+        raise AnalyticsError("connector_error", "unavailable")
+    profile, scopes = _access(devices)
+    selected = args.get("device_id")
+    choices = [key for key, scope in scopes.items() if (selected is None or key == selected) and scope.intersection(wanted)]
+    if not choices:
+        raise AnalyticsError("no_health_access", "unavailable")
+    if len(choices) > 1:
+        raise AnalyticsError("ambiguous_device", "unavailable")
+    device_id = choices[0]
+    metrics = [metric for metric in wanted if metric in scopes[device_id]]
+    envelope["missing_categories"] = [metric for metric in wanted if metric not in metrics]
+
+    start = sleep_start if "sleep" in metrics else first_midnight
+    if cutoff <= start:
+        raise AnalyticsError("empty_range", "unavailable")
+    query = {
+        "start": start.astimezone(zone).isoformat(),
+        "end": date_range["end"],
+        "metrics": metrics,
+        "interval": "day",
+    }
+    if request_id is not None:
+        receipt = _dispatch(ctx, "mobile_request_result", {"request_id": request_id, "wait_seconds": 15})
+    else:
+        receipt = _dispatch(ctx, "mobile_health_summary", {
+            **query, "device_id": device_id, "wait_seconds": 15, "notify_when_ready": False,
+        })
+
+    received_at = _now()
+    end, result_id = _result_end(
+        receipt, request_id, profile, device_id, query, wanted, day_start, next_midnight, received_at,
+    )
+    set_end(end)
+    envelope["provenance"]["metrics"] = metrics
+    status = receipt.get("status")
+    if status in ("running", "pending"):
+        envelope.update(status="pending", request_id=result_id)
+        return
+    if isinstance(status, str) and status in TERMINAL_CODES:
+        raise AnalyticsError(TERMINAL_CODES[status], "unavailable")
+    payload, observed = _result_payload(receipt, start, end, received_at, zone)
+    if observed is not None:
+        envelope["provenance"]["observed_at"] = observed.isoformat()
+    data, flags = _analytics(args, payload, metrics, first, day, zone)
+    if observed is None:
+        flags = [*flags, "observation_time_unknown"]
+    envelope.update(status="ok", data=data, quality_flags=flags)
+
+
+def health_analytics(ctx, args, *, registered_source=None, session_id=None):
+    """Run a read-only analytics request and emit a compact JSON envelope."""
+    kind = args.get("kind") if isinstance(args, dict) else None
+    envelope = {
+        "schema_version": SCHEMA_VERSION,
+        "algorithm_version": ALGORITHM_VERSION,
+        "status": "error",
+        "kind": kind if isinstance(kind, str) and kind in KIND_METRICS else None,
+        "date": None,
+        "range": None,
+        "provenance": {
+            "source": None, "assumed_platform": "apple_health",
+            "metrics": [], "observed_at": None,
+        },
+        "missing_categories": [],
+        "quality_flags": [],
+        "data": None,
+    }
+    try:
+        source = ctx.get_config("source", "mobile")
+        if source not in ("mobile", "conduit"):
+            raise AnalyticsError("invalid_source")
+        if registered_source is not None and source != registered_source:
+            raise AnalyticsError("source_changed", "unavailable")
+        if source == "mobile":
+            envelope["provenance"]["source"] = "hermes_mobile_health_summary"
+        _apply(ctx, args, envelope, source, session_id)
+        return json.dumps(envelope, separators=(",", ":"), allow_nan=False)
+    except AnalyticsError as error:
+        envelope.update(status=error.status, code=error.code)
+    except Exception:
+        envelope.update(status="error", code="analytics_failed", data=None, quality_flags=[])
+    return json.dumps(envelope, separators=(",", ":"), allow_nan=False)

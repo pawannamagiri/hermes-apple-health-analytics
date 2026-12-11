@@ -1,0 +1,291 @@
+"""Analyze summaries from the explicitly selected Conduit source."""
+
+import json
+import re
+from collections import Counter
+from datetime import date, timedelta
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+from .history import history
+from .mobile import (
+    DAY, HISTORY_KINDS, KIND_METRICS, LOOKBACK, OBSERVATION_CLOCK_SKEW, AnalyticsError, _midnight,
+)
+from .normalize import _SERIES, _normalize_workouts, _number, _sleep_stages, _timestamp
+from .scores import daily
+
+
+# Analytics metric: (Conduit category, action, field, wire unit)
+_METRICS = {
+    "sleep": ("sleep", "sleep", "sleep", "min"),
+    "workouts": ("workouts", "workouts", "workout", None),
+    "exercise_minutes": ("activity", "daily", "exercise_time", "min"),
+    "active_energy": ("activity", "daily", "active_energy", "kcal"),
+    "steps": ("activity", "daily", "steps", "count"),
+    "heart_rate_variability": ("heart", "daily", "heart_rate_variability", "ms"),
+    "resting_heart_rate": ("heart", "daily", "resting_heart_rate", "count/min"),
+    "respiratory_rate": ("vitals", "daily", "respiratory_rate", "count/min"),
+    "vo2_max": ("fitness", "daily", "vo2_max", "mL/(kg*min)"),
+    "wrist_temperature": ("vitals", "daily", "wrist_temperature", "degC"),
+}
+_TOTALS = {"exercise_minutes", "active_energy", "steps"}
+
+
+def _authorize(ctx, session_id):
+    try:
+        allowed = (
+            isinstance(session_id, str) and bool(session_id.strip())
+            and ctx.in_delegated_child(include_subprocesses=True) is False
+            and ctx.fork_origin() == ""
+        )
+        enabled = allowed and ctx.has_plugin("conduit_push") is True
+    except Exception:
+        raise AnalyticsError("conduit_unavailable", "unavailable") from None
+    if not allowed:
+        raise AnalyticsError("conduit_session_required", "unavailable")
+    if not enabled:
+        raise AnalyticsError("conduit_unavailable", "unavailable")
+
+
+def _check_profile(response):
+    note = response.get("note")
+    shared = isinstance(note, str) and re.search(r"\bthrough the\s+.+?\s+profile\b", note, re.I | re.S)
+    if "owner" in response or shared:
+        raise AnalyticsError("conduit_cross_profile", "unavailable")
+
+
+def _dispatch(ctx, session_id, query):
+    try:
+        response = ctx.dispatch_tool("conduit_health", query, session_id=session_id)
+        if isinstance(response, str):
+            response = json.loads(response)
+    except Exception:
+        raise AnalyticsError("conduit_error", "unavailable") from None
+    if not isinstance(response, dict):
+        raise AnalyticsError("invalid_response")
+    _check_profile(response)
+    if response.get("ok") is not True:
+        code = "no_health_access" if response.get("error") == "nothing_shared" else "conduit_error"
+        raise AnalyticsError(code, "unavailable")
+    return response
+
+
+def _sync(value):
+    return _timestamp(value.partition(" ")[0]) if isinstance(value, str) else None
+
+
+def _select(overview, selected, wanted):
+    devices = overview.get("devices")
+    if not isinstance(devices, list):
+        raise AnalyticsError("invalid_response")
+    choices, seen = [], set()
+    for device in devices:
+        device_id = device.get("id") if isinstance(device, dict) else None
+        if not isinstance(device_id, str) or not device_id.strip() or device_id in seen:
+            raise AnalyticsError("invalid_response")
+        seen.add(device_id)
+        if selected is not None and selected != device_id:
+            continue
+        categories = device.get("categories_shared")
+        if not isinstance(categories, list) or not all(isinstance(category, str) for category in categories):
+            raise AnalyticsError("invalid_response")
+        metrics = [metric for metric in wanted if _METRICS[metric][0] in categories]
+        if metrics:
+            choices.append((device, metrics))
+    if not choices:
+        raise AnalyticsError("no_health_access", "unavailable")
+    if len(choices) > 1:
+        raise AnalyticsError("ambiguous_device", "unavailable")
+    device, metrics = choices[0]
+    _check_profile(device)
+    return device, metrics
+
+
+def _dated_rows(response, field, key, query, flags):
+    entries = response.get(field)
+    if not isinstance(entries, list):
+        raise AnalyticsError("invalid_response")
+    dated = []
+    for entry in entries:
+        value = entry.get(key) if isinstance(entry, dict) else None
+        try:
+            day = date.fromisoformat(value)
+            if day.isoformat() != value:
+                raise ValueError
+        except (ValueError, TypeError):
+            raise AnalyticsError("invalid_response") from None
+        if not query["from"] <= value <= query["to"]:
+            raise AnalyticsError("request_mismatch", "unavailable")
+        dated.append((day, entry))
+    counts = Counter(day for day, _ in dated)
+    if any(count > 1 for count in counts.values()):
+        flags.add("duplicate_sleep_date" if field == "nights" else "duplicate_bucket_date")
+    return ((day, entry) for day, entry in dated if counts[day] == 1)
+
+
+def _daily_rows(response, query, metrics, rows, flags):
+    units = response.get("units")
+    if not isinstance(units, dict):
+        raise AnalyticsError("invalid_response")
+    valid = {}
+    for metric in metrics:
+        _, _, field, unit = _METRICS[metric]
+        if units.get(field) == unit:
+            valid[metric] = field
+        else:
+            flags.add("invalid_metric_unit")
+    for day, entry in _dated_rows(response, "days", "date", query, flags):
+        for metric, field in valid.items():
+            value = entry.get(field)
+            if value is not None and metric not in _TOTALS:
+                if not isinstance(value, dict) or value.get("avg") is None:
+                    flags.add("invalid_metric_value")
+                    continue
+                value = value["avg"]
+            _, maximum, allow_zero = _SERIES[metric]
+            number = _number(value, flags, "invalid_metric_value", maximum=maximum, allow_zero=allow_zero)
+            if number is not None:
+                rows.setdefault(day, {})[metric] = number
+
+
+def _sleep_rows(response, query, rows, flags):
+    nights = _dated_rows(response, "nights", "night_ending", query, flags)
+    if response.get("unit") != "min":
+        flags.add("invalid_sleep_unit")
+        return
+    for day, entry in nights:
+        hours = {}
+        for field in ("asleep", "in_bed", "awake", "core", "deep", "rem", "unspecified"):
+            minutes = _number(entry.get(field), flags, "invalid_sleep_value", maximum=1440)
+            hours[field] = minutes / 60 if minutes is not None else None
+        values = {"sleep": hours["asleep"], "in_bed": hours["in_bed"], "awake": hours["awake"]}
+        stages = ("core", "deep", "rem", "unspecified")
+        if any(entry.get(stage) is not None and hours[stage] is None for stage in stages):
+            flags.add("sleep_stages_inconsistent")
+        else:
+            values.update(_sleep_stages(
+                {f"{stage}_hours": hours[stage] for stage in stages}, hours["asleep"], None, flags,
+            ))
+        if any(value is not None for value in values.values()):
+            rows.setdefault(day, {}).update(values)
+
+
+def _workouts(response, day, zone, cutoff, observed):
+    entries = response.get("workouts")
+    if not isinstance(entries, list) or type(response.get("truncated", False)) is not bool:
+        raise AnalyticsError("invalid_response")
+    adapted = []
+    for entry in entries:
+        start = _timestamp(entry.get("start")) if isinstance(entry, dict) else None
+        end = _timestamp(entry.get("end")) if isinstance(entry, dict) else None
+        if start is None or ("end" in entry and (end is None or not start <= end <= observed)):
+            raise AnalyticsError("invalid_response")
+        if entry["start"][:10] != day.isoformat() or start.astimezone(zone).date() != day:
+            raise AnalyticsError("request_mismatch", "unavailable")
+        heart_rate = {"average": entry.get("avg_heart_rate"), "maximum": entry.get("max_heart_rate")}
+        adapted.append({
+            "start": entry["start"], "activity_type": entry.get("activity"),
+            "duration_minutes": entry.get("duration_min"),
+            "effort_score": entry.get("effort_score"), "estimated_effort_score": entry.get("estimated_effort_score"),
+            "statistics": {"heart_rate_bpm": heart_rate},
+        })
+    result = _normalize_workouts(adapted, None, cutoff, day, zone)
+    flags = set(result["flags"]) - {"workouts_maybe_truncated"}
+    if response.get("truncated"):
+        flags.add("workouts_truncated")
+    result.update(truncated="workouts_truncated" in flags, flags=sorted(flags))
+    return result
+
+
+def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
+    """Apply the Conduit-only route after the caller checks source opt-in and arguments."""
+    envelope["provenance"].update(source="conduit_health", metrics=[], observed_at=None)
+    if "request_id" in args:
+        raise AnalyticsError("invalid_arguments")
+    _authorize(ctx, session_id)
+    kind = args["kind"]
+    wanted = (args["metric"],) if kind == "trend" else KIND_METRICS[kind]
+    envelope["missing_categories"] = list(wanted)
+    overview = _dispatch(ctx, session_id, {"action": "overview"})
+    device, metrics = _select(overview, args.get("device_id"), wanted)
+    name, synced = device.get("name"), _sync(device.get("last_sync"))
+    if not isinstance(name, str) or not name.strip() or synced is None:
+        raise AnalyticsError("invalid_response")
+    if synced - now > OBSERVATION_CLOCK_SKEW:
+        raise AnalyticsError("observation_time_out_of_range", "unavailable")
+    try:
+        device_zone = ZoneInfo(device.get("time_zone"))
+    except (TypeError, ValueError, ZoneInfoNotFoundError, OSError):
+        raise AnalyticsError("invalid_time_zone", "unavailable") from None
+    if zone is not None and zone.key != device_zone.key:
+        raise AnalyticsError("time_zone_mismatch", "unavailable")
+
+    today = now.astimezone(device_zone).date()
+    day = requested_day or (today - DAY if kind in HISTORY_KINDS else today)
+    if day > today:
+        raise AnalyticsError("future_date")
+    lookback = args.get("days", 28) - 1 if kind in HISTORY_KINDS else LOOKBACK[kind]
+    try:
+        first = day - timedelta(days=lookback)
+        start, next_midnight = _midnight(first, device_zone), _midnight(day + DAY, device_zone)
+    except (ValueError, OverflowError, OSError):
+        raise AnalyticsError("invalid_date") from None
+    observed = min(now, synced)
+    sync_day = observed.astimezone(device_zone).date()
+    cutoff = min(observed, next_midnight)
+    if start >= next_midnight:
+        raise AnalyticsError("invalid_date")
+    as_of = cutoff.astimezone(device_zone).isoformat()
+    flags = set()
+    if now - synced > DAY:
+        flags.add("stale_sync")
+    if cutoff < next_midnight:
+        flags.add("incomplete_day")
+    envelope.update(date=day.isoformat(), quality_flags=sorted(flags), range={
+        "start_date": first.isoformat(), "end_date": day.isoformat(), "timezone": device_zone.key,
+        "start": start.astimezone(device_zone).isoformat(), "end": as_of, "as_of": as_of,
+        "partial": cutoff < next_midnight,
+    })
+    envelope["provenance"]["observed_at"] = synced.isoformat()
+    envelope["missing_categories"] = [metric for metric in wanted if metric not in metrics]
+    if cutoff <= start or (day > sync_day and kind not in HISTORY_KINDS):
+        raise AnalyticsError("date_not_synced", "unavailable")
+
+    rows, data = {}, None
+    for action in ("daily", "sleep", "workouts"):
+        requested = [metric for metric in metrics if _METRICS[metric][1] == action]
+        if not requested:
+            continue
+        query = {
+            "action": action, "device": device["id"], "from": first.isoformat(), "to": min(day, sync_day).isoformat(),
+        }
+        if action == "daily":
+            query["metrics"] = [_METRICS[metric][2] for metric in requested]
+        response = _dispatch(ctx, session_id, query)
+        if (
+            response.get("device") != name or response.get("device_id", device["id"]) != device["id"]
+            or _sync(response.get("last_sync")) != synced
+            or any(response.get(key) != query[key] for key in ("from", "to"))
+        ):
+            raise AnalyticsError("request_mismatch", "unavailable")
+        if action == "daily":
+            _daily_rows(response, query, requested, rows, flags)
+        elif action == "sleep":
+            _sleep_rows(response, query, rows, flags)
+        else:
+            data = _workouts(response, day, device_zone, cutoff, observed)
+            flags.update(data["flags"])
+
+    # Conduit resolves which profile it reads on every call.
+    current, current_metrics = _select(_dispatch(ctx, session_id, {"action": "overview"}), args.get("device_id"), wanted)
+    if (
+        any(current.get(key) != device[key] for key in ("id", "name", "time_zone"))
+        or current_metrics != metrics or _sync(current.get("last_sync")) != synced
+    ):
+        raise AnalyticsError("access_changed", "unavailable")
+
+    if kind in HISTORY_KINDS:
+        data = history(kind, rows, day, args.get("days", 28), args.get("metric"), args.get("series", False))
+    elif kind != "workouts":
+        data = daily(kind, rows, day, target_hours=args.get("target_hours"))
+    envelope["provenance"]["metrics"] = metrics
+    envelope.update(status="ok", data=data, quality_flags=sorted(flags))

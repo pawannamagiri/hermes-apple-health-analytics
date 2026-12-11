@@ -1,0 +1,83 @@
+# Methods and limitations · algorithm 0.1.0
+
+These are descriptive estimates for adults. All weights, stability floors, fallback values, windows and coverage thresholds below are engineering decisions. The references support the choice of signals or describe their limitations. They do not validate this score scale. No diagnostic thresholds, population percentiles, medication guidance or training prescriptions are implied.
+
+## Measurements and dates
+
+The [official mobile connector](https://github.com/NousResearch/hermes-official-plugins/tree/49283ed8d9b2e96918cc732e631fa49234dfacbb/hermes-mobile-app-connector) exposes summaries. Its phone-side source selection, aggregation and deduplication are upstream. A day may contain observations from several devices or apps. A series can change because a device, wear schedule, sampling frequency or provider changed. Daily aggregates lack the raw intervals and observation counts needed to correct these effects.
+
+A date means a calendar day in the requested zone. For sleep, use the date of the night record's end. Query an extra leading day for nights spanning midnight. Use calendar days across clock changes, never a fixed 86,400-second calendar. Do not move the last observed value to today. Missing observations stay missing, even when the surrounding days have data. [HealthKit read permissions](https://developer.apple.com/documentation/healthkit/authorizing-access-to-health-data) can make withheld observations indistinguishable from an empty history.
+
+Only dates before the score date enter its reference distribution. The usual reference window is the preceding 28 calendar days, excluding the current day. A median and difference can be descriptive even when the sample is too small to score. Day coverage says nothing about sampling density within a day. A current-day result can change as new data arrives. Comparing partial volume with full prior days gives a rank **so far**, without projecting the final total.
+
+### Reproduction and input checks
+
+Given identical normalized observations, dates and options, the calculations are deterministic. Repeating a phone query can yield different inputs after synchronization or correction. Daily and history calculations keep full precision until the output, then round floats to at most four decimal places. For a synthetic example with 7 hours asleep, 8 in bed and an 8-hour target, duration adequacy and efficiency are both 87.5, so the sleep score is 87.5. If the previous 28 valid resting rates were all 60 bpm and today's value is 60, its contribution is 50. If 10 of 20 prior days had lower exercise time and four were tied with today's positive value, strain is 60.
+
+Hermes Mobile's day interval supports up to 92 days. Queries use at most 90 analysis days plus one overnight boundary day. Dates come from the ordered bucket boundaries paired with each metric's positional series. A duplicate date is ambiguous. A length mismatch invalidates that series. Range totals, averages and latest observations never substitute for missing daily values. A final partial bucket needs a matching summary cutoff. If supplied, summary bounds must agree with the request within one second. A five-minute clock tolerance applies to observation time around the cutoff and server receipt. Missing observation time is flagged. The device time zone determines the bucket dates. A conflicting UTC offset at either request boundary prevents scoring.
+
+The following numerical limits are input sanity checks on the connector's wire units. They have no medical interpretation. All values must be finite. A blank or incompatible unit invalidates the corresponding daily series.
+
+| Series | Unit | Accepted values |
+|---|---|---|
+| HRV | ms | (0, 1000] |
+| Resting heart rate | bpm | (0, 300] |
+| Respiration | breaths/min | (0, 100] |
+| Wrist temperature | °C | (0, 50] |
+| VO₂ max | ml/kg/min | (0, 150] |
+| Exercise time | min | [0, 1500] |
+| Active energy | kcal | [0, 30000] |
+| Steps | steps | [0, 250000] |
+
+The workout list is limited to the newest 60 upstream. A missing list has unknown count. A returned empty list has count zero. The plugin keeps a small vocabulary of activity types to avoid forwarding arbitrary text. Unrecognized types can still contribute measured duration and effort. Prefer recorded effort over estimated effort when both are present.
+
+### Alternative source for synced profiles
+
+[Conduit](https://github.com/kaishi00/hermes-conduit-notifier) exposes inclusive local dates and a last-sync time. Its daily activity totals include `exercise_time` in minutes. Discrete readings use the daily `avg` field. The adapter maps `count/min` to bpm or breaths/min according to the metric, `mL/(kg*min)` to mL/kg/min and `degC` to °C. The nightly key `night_ending` already identifies the wake day. Divide stage, asleep, awake and in-bed minutes by 60 for scoring. The date alone cannot establish a night's start and end clocks.
+
+Conduit can expose additional categories and raw samples. These calculations use neither detailed readings nor hourly interpolations. A field in a connector's supported vocabulary does not guarantee measurements exist. In particular, the presence of a separate RMSSD identifier cannot turn an SDNN series into RMSSD. The two paths never pool observations. Their rounding, update times and sleep grouping can differ even when the data originated on the same iPhone.
+
+## Sleep, target and shortfall
+
+Let A be reported hours asleep. Use the supplied target T (4–12 hours), or estimate T from at least 14 recorded nights in the preceding 28. Use the inclusive 75th percentile, linearly interpolated at index 0.75(n−1) in sorted observations, bounded to 7–9 hours. Otherwise use 8 hours and label the fallback. The upper quartile reduces the influence of occasional short nights, but chronic restriction, catch-up sleep and selective tracking can bias it. The adult range reflects [NSF recommendations](https://pubmed.ncbi.nlm.nih.gov/29073398/) and [AASM/SRS consensus](https://aasm.org/resources/pdf/adultsleepdurationconsensus.pdf). Individual need requires stronger evidence, such as [sleep extension measurements](https://pubmed.ncbi.nlm.nih.gov/27775095/).
+
+* Duration adequacy D = 100 × min(A / T, 1).
+* Given positive reported time in bed B ≥ A, efficiency E = 100 × A / B. Score = 0.85 D + 0.15 E. Without a defensible denominator the score is D alone. A missing night has no score.
+* Seven-night gross shortfall = sum of max(Tᵢ − Aᵢ, 0) over observed nights ending on the requested date or six preceding dates. Fit each Tᵢ using only earlier observations, so the earliest reference may start 34 days before the requested date. No observations means null. With gaps the sum covers only recorded nights. For an 8 h target, nights of 6, 9 and 7 h contribute 2, 0 and 1 h. This is a historical exposure measure. It cannot predict how many hours will restore performance. [Recovery sleep research](https://pubmed.ncbi.nlm.nih.gov/20815182/) does not establish one-for-one repayment. No activity bonus is assumed.
+* Timing consistency describes night boundaries. For start and end separately, compare adjacent calendar nights in the last 14 using local clock minutes. For absolute difference d, use min(d, 1440 − d), then take the median with at least five valid pairs. A shift from 23:55 to 00:10 is 15 minutes. Gaps break pairs. Night boundaries may include time awake or in bed. This cannot reproduce an epoch-based [Sleep Regularity Index](https://pubmed.ncbi.nlm.nih.gov/37995126/).
+
+[Apple sleep categories](https://developer.apple.com/documentation/healthkit/hkcategoryvaluesleepanalysis) overlap with time in bed. Total asleep already includes any staged and unspecified sleep. Stage duration and wake time are descriptive. Missing in-bed time is common, and observed wake time alone can omit latency and terminal waking. No interruption counts, deep/REM targets or extra restorative credits are inferred. [Consumer tracker agreement with polysomnography varies by stage](https://pubmed.ncbi.nlm.nih.gov/33378539/).
+
+Only nights ending by the cutoff are eligible. Supplied intervals must be positive and no longer than 24 elapsed hours. An asleep duration exceeding that interval by more than 0.05 hours invalidates the night. The same rounding tolerance applies to the sum of stages plus unspecified sleep relative to total sleep. An inconsistent breakdown is suppressed independently of a credible total. Untracked stages stay unknown. Partial coverage can span several nights, so check the requested night's details as well as the window flags.
+
+## Recovery
+
+The proxy measures how favorable daily autonomic readings are relative to the person's usual readings under a directional assumption. [Apple HRV](https://developer.apple.com/documentation/healthkit/hkquantitytypeidentifier/heartratevariabilitysdnn) uses SDNN. [WHOOP](https://support.whoop.com/s/article/Heart-Rate-Variability-HRV-Insights-WHOOP-Metrics?language=en_US) uses sleep-derived RMSSD. A daily average of available SDNN samples cannot be converted to overnight RMSSD. [Resting heart rate sampling](https://support.apple.com/en-us/120277) can vary too. Use only sources with comparable definitions over time.
+
+For each positive signal with a current value and at least 14 valid prior days, transform SDNN in ms with the natural logarithm and resting heart rate in bpm by negation. Let m be the median of transformed history and MAD the median of |x − m|.
+
+* z = (x_today − m) / max(1.4826 × MAD, floor).
+* The floor is 0.10 for log SDNN and 2 bpm for resting heart rate. The factor makes MAD comparable to standard deviation for a normal distribution. The floors limit amplification of small changes in flat histories.
+* Component = 50 + 50 × tanh(z / 2). A reading at the transformed median gives 50. The score is the equally weighted mean of eligible components. One signal is allowed, with reduced evidence. Zero signals gives null. Displayed medians and deltas use original units, so log-space centering can differ slightly for even sample sizes.
+
+Sleep appears as context with zero recovery weight, avoiding an assumed causal penalty or double counting. This estimate does not establish readiness, fatigue, illness, or adequate rest between specific workouts. Higher HRV can occur during positive adaptation and during overload. See [Bellenger et al.](https://pubmed.ncbi.nlm.nih.gov/26888648/). There is no reliable overnight alignment for day-level respiration, temperature and heart rate. They cannot isolate psychological or physiological stress from activity, posture, illness and arousal. See the [ambulatory HRV study](https://pubmed.ncbi.nlm.nih.gov/38684167/).
+
+## Activity and workouts
+
+Use exercise minutes when scoreable, with active kcal as a separate fallback. Avoid adding overlapping activity totals or adding workout energy to a daily total. With n ≥ 14 observed prior days, positive activity receives 100 × (number below today's value + 0.5 × number tied) / n. Observed zero receives zero when eligible. Equal positive values in a constant baseline give 50. This rank can saturate and depends on activity history. A zero rank can also mean activity below every prior observation. Always check the measured quantity and selected metric. Energy expenditure is subject to [device error](https://pubmed.ncbi.nlm.nih.gov/28538708/).
+
+Compare the mean on observed days in the latest seven days, including the target, with the preceding 21. Counts matter because missing rest days can inflate means. This is an activity-volume comparison. It cannot establish cardiovascular load, strength stimulus, acute injury risk or exercise tolerance.
+
+Workout effort uses available 1–10 effort and duration in minutes. Their product has arbitrary units, inspired by [session RPE](https://pubmed.ncbi.nlm.nih.gov/11708692/). [Apple effort](https://www.apple.com/newsroom/2024/09/watchos-11-is-available-today/) can be estimated automatically or edited. The product has no established equivalence to a calibrated RPE interview or Apple's training load. Workout mean and peak heart rate cannot recover minutes spent in zones. A measured peak is a poor substitute for personal maximum. [TRIMP and zone methods](https://pmc.ncbi.nlm.nih.gov/articles/PMC6135970/) need inputs beyond the available summaries. Strength work may produce substantial fatigue at modest heart rates.
+
+## History
+
+Trends use observed days, inclusive interpolated quartiles and disjoint first and last thirds, each spanning floor(days / 3) days. Change is the last median minus the first. The middle contributes to the overall distribution. Ordinarily each comparison group needs at least two observations and at least half of its dates. [VO₂ max](https://support.apple.com/en-us/108790) is an opportunistic estimate, so at least three distinct days per third can also support a sparse comparison. Gaps and changes in exercise type affect interpretation. No extrapolated fitness age is provided.
+
+Patterns compare Saturday–Sunday with Monday–Friday sleep by end date. Duration variability is the unscaled median absolute deviation. Pair exercise minutes on day d with sleep duration and, separately, valid efficiency on d+1. Use Spearman's rank correlation (Pearson correlation of average ranks for ties) on at least ten complete calendar pairs with variation in both variables. No gap bridging, p-values or causal claims. Serial dependence, shift work, weekday schedules and individual selection can dominate these associations.
+
+## Design references and licensing
+
+We studied [NOOP's Swift analytics](https://github.com/ryanbr/noop/tree/2a1de7609843b095505274ad6fc811757210be80/Packages/StrandAnalytics), its [analytics guide](https://github.com/ryanbr/noop/blob/2a1de7609843b095505274ad6fc811757210be80/docs/ANALYTICS.md) and [discussion 2922](https://github.com/ryanbr/noop/issues/2922). Its [PolyForm Noncommercial license](https://github.com/ryanbr/noop/blob/2a1de7609843b095505274ad6fc811757210be80/LICENSE) covers code and documentation. This project implements its own methods and includes no NOOP code, documentation or fixtures.
+
+NOOP can use beat intervals, sleep-stage quotas, weighted physiological deviations, reserve-based heart-rate zones, activity-filtered stress and modeled fitness age. The connector lacks comparable signal resolution. We chose transparent coverage, conservative missing-data handling, explicit sleep shortfall and descriptive fitness changes. The [community evaluation](https://github.com/LeonardSEO/wearable5.0/blob/a43505fa7357675ae4e48250188ce875cccf38b6/NOOP_HANDOFF.md) reported only one of nine held-out recoveries within three points of WHOOP. Matching one wearable's proprietary scores on a single person would not demonstrate validity for other people or devices.

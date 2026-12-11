@@ -1,0 +1,106 @@
+# Hermes Health Analytics
+
+Ask Hermes how last night's sleep compares with your usual nights, how far today's resting heart rate is from baseline, or how your recorded fitness has changed over 90 days. This standalone Python plugin calculates the numbers on the Hermes host and returns versioned JSON through one tool, `health_analytics`.
+
+By default it reads Apple Health data through the official [Hermes Mobile connector](https://hermesagent.com/marketplace/hermes-mobile-app-connector). Profiles already using [Hermes Conduit](https://github.com/kaishi00/hermes-conduit-notifier) can explicitly select their synced summaries instead. No particular watch, data export, new server, API key or extra Python package is required. Available measurements depend on the phone, sources and permissions.
+
+**These are nonclinical estimates for adults.** The scores are independent of WHOOP. A score of 80 is neither a probability nor a medical assessment. See [Methods](docs/METHODS.md) for equations, evidence and limitations.
+
+## Set up in a private profile
+
+1. Use Hermes Agent with the official `hermes-mobile-app-connector` 2.0.3 or compatible, enabled in the same profile. This release targets Hermes ≥0.23.6 and has been exercised on Hermes 1.0.1. If missing, install the connector with `hermes plugins install hermes-mobile-app-connector`.
+2. In Hermes on iPhone, open Settings → Device Access, select that agent and grant Health **read** access only for desired categories. Allow the corresponding reads in Apple Health. Keep Health write access off unless another workflow needs it.
+3. Review and install the plugin in the same profile. The local install below assumes a clean checkout and the default profile. For a named profile, replace the first path with `$HOME/.hermes/profiles/NAME` using the existing profile's exact directory. This explicitly selects the destination for both the files and the enable command. The copy stops if the plugin directory exists.
+
+```sh
+export HERMES_HOME="$HOME/.hermes"
+dest="$HERMES_HOME/plugins/hermes-health-analytics"
+test -d "$HERMES_HOME" &&
+  mkdir -p "$HERMES_HOME/plugins" &&
+  mkdir "$dest" &&
+  cp -R plugin.yaml __init__.py health_analytics skills "$dest/" &&
+  hermes plugins enable hermes-health-analytics
+```
+
+For a public GitHub release, use `hermes plugins install OWNER/hermes-health-analytics --ref FULL_COMMIT_SHA --enable` with the published owner and reviewed 40-character commit. After catalog acceptance, the shorter command is `hermes plugins install hermes-health-analytics`.
+
+4. Check that `mobile_device` is enabled for the intended private surface in `hermes tools`. Start a new session. The bundled skill is `hermes-health-analytics:analytics`. Ask “Use health_analytics for my sleep score last night. Which inputs were missing?” or “Compare my estimated VO₂ max over the last 90 days.”
+
+To stop using the tool, run `hermes plugins disable hermes-health-analytics` and start a new session. Revoke sharing separately in the selected phone app. Disabling this plugin leaves the connector and its other tools available.
+
+### Optional Conduit source
+
+If you already sync Apple Health to this profile through Conduit, you can analyze the last sync while your phone is offline. Use Hermes 1.0.1 with `conduit_push` enabled and the `conduit` toolset available in the private session. In place of steps 1 and 2, enable Health sharing in Conduit for that same profile. After installation, run `hermes plugins config hermes-health-analytics` in a terminal and set Source to `conduit`. You can also merge this setting into the profile's `config.yaml`, preserving other entries.
+
+```yaml
+plugins:
+  entries:
+    hermes-health-analytics:
+      settings:
+        source: conduit
+```
+
+Reload the plugin or restart the relevant Hermes process after a source change, then open a new session. Set `source` back to `mobile` to return to the default. The manifest's Mobile dependency is advisory. The tool uses one configured source per profile. A model cannot select another source in a call, and a failed read never causes fallback.
+
+Conduit requires a main conversation with a session ID. The plugin refuses delegated and detached runs. Check the sync timestamp before using recent data. A sync older than 24 hours adds `stale_sync`. A daily request beyond the most recently synced date returns `date_not_synced`. You can request an earlier date explicitly. This adapter uses night totals and leaves clock consistency unavailable because Conduit's optional bedtime and wake strings have no guaranteed format. Daily effort aggregates cannot be assigned to individual workouts.
+
+## Pick the smallest query
+
+| Kind | Read categories | Result |
+|---|---|---|
+| `sleep` | Sleep | Sleep score, target, stage durations when available, night timing consistency and seven-night gross shortfall |
+| `recovery` | Resting heart rate, HRV, sleep | Relative autonomic score, signal weights, baselines, differences and sleep context |
+| `strain` | Exercise minutes, active energy | Personal activity-volume rank and recent 7 vs preceding 21 days |
+| `workouts` | Workouts | Sessions starting that day, duration, mean/peak HR and effort × minutes when available |
+| `trend` | One metric | Distribution, coverage and change between first and last thirds, optional observed daily points |
+| `patterns` | Sleep, exercise minutes | Weekend vs weekday sleep, duration variability and associations with the next sleep duration and efficiency |
+
+Daily questions default to today. History ends yesterday by default. Supply an inclusive ISO `date` and a device-matching IANA `timezone` when needed. Without a zone, Mobile uses the server calendar for the request and Conduit uses the synced device calendar. The phone groups buckets in its own zone. If a request fails with `time_zone_mismatch`, use the device's zone in a fresh request.
+
+Each of these examples is a separate tool request.
+
+```json
+{"kind":"sleep","date":"2026-01-31","timezone":"America/Chicago","target_hours":8}
+```
+
+```json
+{"kind":"trend","metric":"vo2_max","days":90}
+```
+
+```json
+{"kind":"patterns","days":28}
+```
+
+- `target_hours` is optional for sleep and recovery (4–12). It sets the comparison target. It has zero weight in the recovery score.
+- `days` is for trend and patterns (7–90, default 28). Trend requires one `metric` from `sleep`, `exercise_minutes`, `active_energy`, `steps`, `heart_rate_variability`, `resting_heart_rate`, `respiratory_rate`, `vo2_max` or `wrist_temperature`. Only trend accepts `series: true`.
+- With multiple eligible devices, supply the intended `device_id` from `mobile_devices` or the configured Conduit overview. Results are never mixed across phones. Select an Apple Health device. Hermes Mobile also serves Android and does not certify the underlying measurement method.
+
+## Read the contract
+
+Schema version 1 and algorithm version 0.1.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+
+- `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
+- `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.
+- `pending` carries a `request_id`. Repeat the same analytics call with that ID and the resolved date. The tool checks the original request through `mobile_request_result`. It will not schedule a reply. Open the phone app if background wake is delayed. The connector normally expires requests in five minutes.
+- `unavailable` or `error` carries a machine-readable `code`. Check pairing and per-profile grants for `no_health_access`. For expired or cancelled requests, confirm sharing and start a new query if still needed. Never use a pending request as evidence.
+
+## Privacy and boundaries
+
+The default source calls only `mobile_devices`, `mobile_health_summary` and `mobile_request_result` through Hermes. It intersects categories with current grants and checks returned access again. The optional source calls only `conduit_health` for its permission and freshness overview and relevant daily, sleep or workout summaries. It rechecks the overview before returning results. That overview includes metadata about other shared categories, which the plugin discards.
+
+Conduit retains synced data under its own sharing controls. The adapter rejects reported cross-profile reads. Conduit currently indicates another profile's ownership in a text note, and its individual read responses lack a stable profile identifier. **For strict isolation, turn off Conduit's “Share with this host's other profiles” setting** and use the profile directly paired for Health.
+
+Calculations run in memory. The plugin adds no database, credential handling, network client, telemetry, health writes, scheduled jobs or model calls. The analytics result omits raw envelopes, personal identifiers, workout source names, device names and unrelated categories. A pending Mobile request ID is needed to resume a request.
+
+**Derived measurements and scores are sensitive.** Hermes can send tool results to the configured model provider and retain them in sessions, logs, tracing or backups. Use a trusted profile, model and delivery channel. The [connector](https://github.com/NousResearch/hermes-official-plugins/tree/49283ed8d9b2e96918cc732e631fa49234dfacbb/hermes-mobile-app-connector) maintains its own profile-scoped device queue, can contact its configured wake relay and prunes request arguments and results after 24 hours. Chat history can persist longer. This plugin cannot enforce deletion elsewhere or restrict independent use of other enabled tools.
+
+## Develop and review
+
+Use Python 3.11+ with IANA time-zone data. All committed test inputs are synthetic.
+
+```sh
+python3 -m unittest discover -s tests -v
+hermes plugins validate . --install-deps
+```
+
+With Hermes importable, the suite also discovers the plugin in a temporary home and dispatches a request to a synthetic connector. Without Hermes that test is skipped. The [CI workflow](.github/workflows/ci.yml) runs the lightweight suite and a Hermes integration job. See the [release checklist and catalog template](docs/SUBMISSION.md). Licensed under [MIT](LICENSE).

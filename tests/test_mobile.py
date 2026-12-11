@@ -1,0 +1,378 @@
+import importlib.util
+import json
+import sys
+import unittest
+from copy import deepcopy
+from datetime import UTC, date, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from health_analytics import mobile
+
+
+DEVICE = "synthetic-device"
+REQUEST_ID = "2b1d1c95617f4c94a73b350115554168"
+NOW = datetime(2026, 3, 9, 16, tzinfo=UTC)
+
+
+def device(metrics, device_id=DEVICE, grants=None):
+    return {
+        "id": device_id,
+        "name": "private-name",
+        "grants": ["health.read"] if grants is None else grants,
+        "scope": {"health_metrics": metrics, "health_write_metrics": ["weight"]},
+    }
+
+
+class Connector:
+    def __init__(self, *devices, enabled=True):
+        self.enabled = enabled
+        self.settings = {}
+        self.access = {"profile": "private-profile", "devices": list(devices)}
+        self.calls = []
+        self.status = "succeeded"
+        self.change_receipt = None
+        self.saved_query = None
+
+    def get_config(self, key, default=None):
+        return self.settings.get(key, default)
+
+    def has_plugin(self, name):
+        return self.enabled and name == mobile.CONNECTOR
+
+    def dispatch_tool(self, name, args):
+        self.calls.append((name, deepcopy(args)))
+        if name == "mobile_devices":
+            return json.dumps(self.access)
+        if name == "mobile_health_summary":
+            selected = args["device_id"]
+            self.saved_query = {key: args[key] for key in ("start", "end", "metrics", "interval")}
+        elif name == "mobile_request_result":
+            selected = DEVICE
+        else:
+            raise AssertionError(name)
+        receipt = {
+            "id": REQUEST_ID,
+            "profile": self.access["profile"],
+            "operation": "health.summary",
+            "device_id": selected,
+            "current_access": deepcopy(self.access),
+            "arguments": deepcopy(self.saved_query),
+            "status": self.status,
+            "created_at": NOW.timestamp(),
+            "result": {"status": "succeeded", "observed_at": "2026-03-09T16:00:01Z", "data": {"raw": "private-sample"}},
+        }
+        if self.change_receipt:
+            self.change_receipt(receipt)
+        return json.dumps(receipt)
+
+
+class MobileTests(unittest.TestCase):
+    def run_tool(self, ctx, now=NOW, **args):
+        with patch.object(mobile, "_now", return_value=now):
+            raw = mobile.health_analytics(ctx, args)
+        for private in (DEVICE, "private-name", "private-profile", "private-sample", "private-error"):
+            self.assertNotIn(private, raw)
+        return json.loads(raw)
+
+    def load_plugin(self):
+        source = Path(__file__).resolve().parents[1] / "__init__.py"
+        spec = importlib.util.spec_from_file_location("test_plugin", source, submodule_search_locations=[str(source.parent)])
+        package = importlib.util.module_from_spec(spec)
+        self.enterContext(patch.dict(sys.modules, {spec.name: package}))
+        spec.loader.exec_module(package)
+        return package
+
+    def test_registers_native_tool_and_skill(self):
+        package = self.load_plugin()
+        source = Path(package.__file__)
+        tools, skills = [], []
+        ctx = Connector(enabled=False)
+        ctx.register_tool = lambda **entry: tools.append(entry)
+        ctx.register_skill = lambda *args: skills.append(args)
+        package.register(ctx)
+        self.assertEqual(len(tools), 1)
+        self.assertEqual((tools[0]["name"], tools[0]["toolset"]), ("health_analytics", "mobile_device"))
+        self.assertEqual(json.loads(tools[0]["handler"]({"kind": "workouts"}))["code"], "connector_unavailable")
+        self.assertEqual(skills, [("analytics", source.parent / "skills" / "analytics" / "SKILL.md")])
+
+    def test_registers_conduit_and_forwards_session_and_validated_dates(self):
+        package = self.load_plugin()
+        ctx = Connector(device(["workouts"]))
+        ctx.settings["source"] = "conduit"
+        ctx.register_tool = Mock()
+        ctx.register_skill = Mock()
+        available = {mobile.CONNECTOR}
+        ctx.has_plugin = Mock(side_effect=lambda name: name in available)
+        package.register(ctx)
+        ctx.register_tool.assert_called_once()
+        entry = ctx.register_tool.call_args.kwargs
+        self.assertEqual((entry["name"], entry["toolset"]), ("health_analytics", "conduit"))
+        self.assertNotIn("source", entry["schema"]["parameters"]["properties"])
+        self.assertFalse(entry["check_fn"]())
+        ctx.has_plugin.assert_called_once_with("conduit_push")
+
+        def complete(_ctx, _args, envelope, *_context):
+            envelope.update(status="ok")
+            envelope["provenance"]["source"] = "conduit_health"
+
+        apply_conduit = Mock(side_effect=complete)
+        plugin_mobile = sys.modules[f"{package.__name__}.health_analytics.mobile"]
+        modules = {f"{package.__name__}.health_analytics.conduit": SimpleNamespace(apply_conduit=apply_conduit)}
+        args = {"kind": "workouts", "timezone": "UTC"}
+        with patch.dict(sys.modules, modules), patch.object(plugin_mobile, "_now", return_value=NOW):
+            handler = entry["handler"]
+            available.add("conduit_push")
+            self.assertTrue(entry["check_fn"]())
+            self.assertEqual(json.loads(handler({**args, "request_id": REQUEST_ID}))["code"], "invalid_arguments")
+            apply_conduit.assert_not_called()
+
+            for query, requested_day in ((args, None), ({**args, "date": "2026-03-08"}, date(2026, 3, 8))):
+                with self.subTest(requested_day=requested_day):
+                    result = json.loads(handler(query, session_id="synthetic-session"))
+                    self.assertEqual(result["status"], "ok")
+                    self.assertEqual(result["provenance"]["source"], "conduit_health")
+                    forwarded = apply_conduit.call_args.args
+                    self.assertEqual(forwarded[:2], (ctx, query))
+                    self.assertEqual(forwarded[3:], (mobile.ZoneInfo("UTC"), requested_day, NOW, "synthetic-session"))
+
+            apply_conduit.side_effect = RuntimeError("private-error")
+            self.assertEqual(json.loads(handler(args))["code"], "analytics_failed")
+            ctx.settings["source"] = "mobile"
+            self.assertFalse(entry["check_fn"]())
+            self.assertEqual(json.loads(handler(args))["code"], "source_changed")
+            self.assertEqual(apply_conduit.call_count, 3)
+        self.assertEqual(ctx.calls, [])
+
+    def test_rejects_invalid_source_and_model_override_without_dispatch(self):
+        package = self.load_plugin()
+        ctx = Connector(device(["workouts"]))
+        ctx.register_tool = Mock()
+        ctx.register_skill = Mock()
+        ctx.settings["source"] = "unknown"
+        package.register(ctx)
+        ctx.register_tool.assert_not_called()
+
+        ctx.settings["source"] = "mobile"
+        package.register(ctx)
+        entry = ctx.register_tool.call_args.kwargs
+        self.assertTrue(entry["check_fn"]())
+        handler = entry["handler"]
+        args = {"kind": "workouts"}
+        self.assertEqual(json.loads(handler({**args, "source": "conduit"}))["code"], "invalid_arguments")
+        ctx.settings["source"] = "conduit"
+        self.assertEqual(json.loads(handler(args))["code"], "source_changed")
+        ctx.settings["source"] = "unknown"
+        self.assertFalse(entry["check_fn"]())
+        self.assertEqual(json.loads(handler(args))["code"], "invalid_source")
+        self.assertEqual(ctx.calls, [])
+
+    def test_uses_one_scoped_query_spanning_dst(self):
+        ctx = Connector(device(["sleep", "resting_heart_rate", "steps"]))
+        with patch.object(mobile, "_analytics", return_value=({"score": 73}, ["synthetic_flag"])) as calculate:
+            result = self.run_tool(ctx, kind="recovery", date="2026-03-08", timezone="America/Chicago", target_hours=8)
+        self.assertEqual(ctx.calls, [
+            ("mobile_devices", {}),
+            ("mobile_health_summary", {
+                "metrics": ["sleep", "resting_heart_rate"], "interval": "day", "device_id": DEVICE,
+                "start": "2026-02-07T00:00:00-06:00", "end": "2026-03-09T00:00:00-05:00",
+                "wait_seconds": 15, "notify_when_ready": False,
+            }),
+        ])
+        self.assertEqual(calculate.call_args.args[2:5], (["sleep", "resting_heart_rate"], date(2026, 2, 8), date(2026, 3, 8)))
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["range"]["start_date"], "2026-02-08")
+        self.assertFalse(result["range"]["partial"])
+        self.assertEqual(result["missing_categories"], ["heart_rate_variability"])
+        self.assertEqual(result["quality_flags"], ["synthetic_flag"])
+        self.assertEqual(result["provenance"], {
+            "source": "hermes_mobile_health_summary", "assumed_platform": "apple_health",
+            "metrics": ["sleep", "resting_heart_rate"], "observed_at": "2026-03-09T16:00:01+00:00",
+        })
+        self.assertEqual(result["data"], {"score": 73})
+
+    def test_pending_resume_uses_earlier_today_cutoff(self):
+        ctx = Connector(device(["workouts"]))
+        ctx.status = "running"
+        pending = self.run_tool(ctx, NOW.replace(microsecond=654321), kind="workouts", timezone="UTC")
+        self.assertEqual(pending["status"], "pending")
+        self.assertEqual(pending["request_id"], REQUEST_ID)
+        self.assertEqual(ctx.saved_query["end"], "2026-03-09T16:00:00+00:00")
+        still_pending = self.run_tool(ctx, NOW.replace(minute=11), kind="workouts", timezone="UTC", request_id=REQUEST_ID)
+        self.assertEqual(still_pending["status"], "pending")
+        self.assertEqual(still_pending["range"]["as_of"], pending["range"]["as_of"])
+
+        ctx.status = "succeeded"
+        with patch.object(mobile, "_analytics", return_value=({"workouts": []}, [])) as calculate:
+            resumed = self.run_tool(ctx, NOW.replace(minute=12), kind="workouts", timezone="UTC", request_id=REQUEST_ID)
+        self.assertEqual([name for name, _ in ctx.calls], [
+            "mobile_devices", "mobile_health_summary", "mobile_devices", "mobile_request_result",
+            "mobile_devices", "mobile_request_result",
+        ])
+        self.assertEqual(ctx.calls[-1][1], {"request_id": REQUEST_ID, "wait_seconds": 15})
+        self.assertEqual(resumed["status"], "ok")
+        self.assertEqual(calculate.call_args.args[1]["end"], pending["range"]["as_of"])
+        self.assertNotIn(REQUEST_ID, json.dumps(resumed))
+        self.assertTrue(resumed["range"]["partial"])
+        self.assertEqual(resumed["range"]["as_of"], pending["range"]["as_of"])
+
+        with patch.object(mobile, "_analytics", return_value=({"workouts": []}, [])):
+            after_midnight = self.run_tool(
+                ctx, datetime(2026, 3, 10, 0, 1, tzinfo=UTC), kind="workouts", timezone="UTC",
+                date=pending["date"], request_id=REQUEST_ID,
+            )
+        self.assertEqual(after_midnight["status"], "ok")
+        self.assertTrue(after_midnight["range"]["partial"])
+        self.assertEqual(after_midnight["range"]["as_of"], pending["range"]["as_of"])
+
+    def test_refuses_inconsistent_receipts_before_processing_payload(self):
+        changes = {
+            "id": lambda receipt: receipt.update(id="b4602b485b014413a6e2abdca74d20e8"),
+            "device": lambda receipt: receipt.update(device_id="another-device"),
+            "profile": lambda receipt: receipt.update(profile="another-profile"),
+            "operation": lambda receipt: receipt.update(operation="calendar.events"),
+            "current_access": lambda receipt: receipt.pop("current_access"),
+            "grant": lambda receipt: receipt["current_access"]["devices"][0].update(grants=[]),
+            "scope": lambda receipt: receipt["current_access"]["devices"][0]["scope"].update(health_metrics=[]),
+            "interval": lambda receipt: receipt["arguments"].update(interval="week"),
+            "metrics": lambda receipt: receipt["arguments"].update(metrics=["workouts", "sleep"]),
+            "start": lambda receipt: receipt["arguments"].update(start="2026-03-08T00:00:00Z"),
+            "future_end": lambda receipt: receipt["arguments"].update(end="2026-03-09T16:13:00Z"),
+            "earlier_end": lambda receipt: receipt["arguments"].update(end="2026-03-08T23:59:00Z"),
+            "end_after_creation": lambda receipt: receipt["arguments"].update(end="2026-03-09T16:01:00Z"),
+        }
+        for field, change in changes.items():
+            with self.subTest(field=field):
+                ctx = Connector(device(["workouts"]))
+                ctx.saved_query = {"start": "2026-03-09T00:00:00Z", "end": "2026-03-09T16:00:00Z", "metrics": ["workouts"], "interval": "day"}
+                ctx.change_receipt = change
+                with patch.object(mobile, "_analytics") as calculate:
+                    result = self.run_tool(ctx, NOW.replace(minute=12), kind="workouts", timezone="UTC", request_id=REQUEST_ID)
+                self.assertIn(result["code"], {"request_mismatch", "invalid_response", "access_changed"})
+                self.assertIsNone(result["data"])
+                self.assertNotIn("request_id", result)
+                calculate.assert_not_called()
+
+    def test_rejects_ambiguous_devices_until_explicitly_selected(self):
+        ctx = Connector(device(["steps"]), device(["steps"], "second-device"), device(["steps"], "write-only", ["health.write"]))
+        result = self.run_tool(ctx, kind="trend", metric="steps", timezone="UTC")
+        self.assertEqual(result["code"], "ambiguous_device")
+        self.assertEqual(ctx.calls, [("mobile_devices", {})])
+        ctx.status = "pending"
+        result = self.run_tool(ctx, kind="trend", metric="steps", timezone="UTC", device_id="second-device")
+        self.assertEqual(result["status"], "pending")
+        self.assertEqual(result["date"], "2026-03-08")
+        self.assertEqual(ctx.saved_query["start"], "2026-02-09T00:00:00+00:00")
+        self.assertEqual(ctx.calls[-1][1]["device_id"], "second-device")
+
+    def test_passes_only_verified_payload_and_arguments_to_analytics_modules(self):
+        ctx = Connector(device(["steps"]))
+        day = date(2026, 3, 8)
+        rows = {day: {"steps": 42}}
+        normalize = Mock(return_value=(rows, {}, []))
+        history = Mock(return_value={"count": 1})
+        modules = {
+            "health_analytics.normalize": SimpleNamespace(normalize=normalize),
+            "health_analytics.history": SimpleNamespace(history=history),
+        }
+        with patch.dict(sys.modules, modules):
+            result = self.run_tool(ctx, kind="trend", metric="steps", days=7, series=True, timezone="UTC")
+        normalize.assert_called_once_with(
+            {"raw": "private-sample", "end": "2026-03-09T00:00:00+00:00"},
+            ["steps"], date(2026, 3, 2), day, mobile.ZoneInfo("UTC"),
+        )
+        history.assert_called_once_with("trend", rows, day, 7, "steps", True)
+        self.assertEqual(result["data"], {"count": 1})
+
+    def test_verifies_terminal_payload_bounds_and_device_zone(self):
+        cases = (
+            ({}, "ok", None),
+            ({"interval": "day", "start": "2026-02-07T05:59:59Z", "end": "2026-03-09T05:00:01Z",
+              "time_zone": "America/Winnipeg"}, "ok", None),
+            ({"interval": "week"}, "error", "request_mismatch"),
+            ({"start": "2026-02-07T06:00:01.000001Z"}, "error", "request_mismatch"),
+            ({"end": "2026-03-09T05:00:02Z"}, "error", "request_mismatch"),
+            ({"start": "private-error"}, "error", "invalid_response"),
+            ({"end": None}, "error", "invalid_response"),
+            ({"time_zone": "America/Regina"}, "unavailable", "time_zone_mismatch"),
+            ({"time_zone": "America/Bogota"}, "unavailable", "time_zone_mismatch"),
+            ([], "error", "invalid_response"),
+        )
+        for payload, status, code in cases:
+            with self.subTest(payload=payload):
+                ctx = Connector(device(["sleep"]))
+                ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
+                with patch.object(mobile, "_analytics", return_value=({"score": 73}, [])) as calculate:
+                    result = self.run_tool(ctx, kind="recovery", date="2026-03-08", timezone="America/Chicago")
+                self.assertEqual((result["status"], result.get("code")), (status, code))
+                if status == "ok":
+                    calculate.assert_called_once()
+                else:
+                    calculate.assert_not_called()
+                    self.assertIsNone(result["data"])
+                    self.assertNotIn("request_id", result)
+                    if code == "time_zone_mismatch":
+                        self.assertNotIn(payload["time_zone"], json.dumps(result))
+
+    def test_observation_uses_only_result_timestamp_with_five_minutes_of_skew(self):
+        cases = (
+            (None, "ok", None),
+            ("private-error", "error", "invalid_response"),
+            ("2026-03-09T15:59:59Z", "ok", None),
+            ("2026-03-09T15:55:00Z", "ok", None),
+            ("2026-03-09T15:54:59Z", "unavailable", "observation_time_out_of_range"),
+            ("2026-03-09T16:05:00Z", "ok", None),
+            ("2026-03-09T16:05:01Z", "unavailable", "observation_time_out_of_range"),
+        )
+        for timestamp, status, code in cases:
+            with self.subTest(timestamp=timestamp):
+                ctx = Connector(device(["workouts"]))
+
+                def change(receipt):
+                    result = receipt["result"]
+                    result["data"]["observed_at"] = "2026-03-09T16:00:01Z"
+                    if timestamp is None:
+                        del result["observed_at"]
+                    else:
+                        result["observed_at"] = timestamp
+
+                ctx.change_receipt = change
+                with patch.object(mobile, "_analytics", return_value=({"workouts": []}, [])) as calculate:
+                    result = self.run_tool(ctx, kind="workouts", timezone="UTC")
+                self.assertEqual((result["status"], result.get("code")), (status, code))
+                if status == "ok":
+                    calculate.assert_called_once()
+                    expected = datetime.fromisoformat(timestamp).isoformat() if timestamp else None
+                    self.assertEqual(result["provenance"]["observed_at"], expected)
+                    self.assertEqual(result["quality_flags"], [] if timestamp else ["observation_time_unknown"])
+                else:
+                    calculate.assert_not_called()
+                    self.assertIsNone(result["data"])
+
+    def test_rejects_invalid_arguments_before_dispatch(self):
+        invalid = (
+            {"kind": []}, {"kind": "trend"}, {"kind": "trend", "metric": "workouts"},
+            {"kind": "trend", "metric": "steps", "series": 1}, {"kind": "sleep", "metric": "sleep"},
+            {"kind": "patterns", "series": True}, {"kind": "patterns", "days": True},
+            {"kind": "patterns", "days": 91}, {"kind": "recovery", "target_hours": float("nan")},
+            {"kind": "strain", "target_hours": 8}, {"kind": "workouts", "days": 7},
+            {"kind": "workouts", "date": "20260309"}, {"kind": "workouts", "timezone": "Unknown/Zone"},
+            {"kind": "workouts", "request_id": "private-error"}, {"kind": "workouts", "unknown": "private-error"},
+        )
+        ctx = Connector(device(["workouts"]))
+        for args in invalid:
+            with self.subTest(args=args):
+                self.assertEqual(self.run_tool(ctx, **args)["code"], "invalid_arguments")
+        self.assertEqual(ctx.calls, [])
+
+    def test_dispatch_errors_remain_machine_codes(self):
+        ctx = Connector(device(["workouts"]))
+        ctx.change_receipt = lambda receipt: receipt.update(id=None, status="failed", error="private-error")
+        result = self.run_tool(ctx, kind="workouts", timezone="UTC")
+        self.assertEqual(result["code"], "request_failed")
+        self.assertIsNone(result["data"])
+
+
+if __name__ == "__main__":
+    unittest.main()

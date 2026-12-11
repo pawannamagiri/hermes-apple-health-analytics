@@ -1,0 +1,322 @@
+"""Daily estimates from date-keyed, normalized measurements.
+
+Sleep uses 85% capped duration adequacy and 15% valid asleep/in-bed
+efficiency, or duration alone. Its automatic target is the inclusive 75th
+percentile of at least 14 prior observations in 28 nights, bounded to 7–9 h,
+with an 8 h default. Seven-night shortfall sums each observed night's deficit
+against that night's own target. A surplus never cancels a deficit.
+Sleep timing consistency uses the median shortest clock change, in minutes,
+for night starts and ends across adjacent calendar nights in the last 14
+nights, including the requested night. Each estimate needs five valid pairs
+and has no effect on the sleep score.
+
+Recovery averages eligible log-HRV and inverse RHR scores equally. Each score
+is 50 + 50*tanh(z/2), where z is the oriented deviation from the prior median
+divided by max(1.4826*MAD, floor). The floors are 0.10 log-ms and 2 bpm.
+Sleep sufficiency is context. HRV is Apple Health daily SDNN in milliseconds.
+
+Strain selects exercise minutes, falling back to active energy when exercise
+minutes cannot be scored. Its midrank percentile counts half of the ties.
+All relative scores need 14 valid observations in the preceding 28 days.
+Observed zero volume remains a measurement and scores zero when eligible.
+The 7-day and preceding 21-day means use observed days only, with the queried
+day in the 7-day window.
+"""
+
+from datetime import date, timedelta
+from math import isfinite, log, tanh
+from statistics import mean, median, quantiles
+
+
+Rows = dict[date, dict[str, float]]
+PRIOR_DAYS = 28
+MIN_PRIOR = 14
+HIGHER_MEANS = {
+    "sleep": "greater sleep adequacy",
+    "recovery": "more favorable recovery signals relative to personal history",
+    "strain": "higher activity volume relative to personal history",
+}
+
+
+def daily(kind: str, rows: Rows, day: date, target_hours: float | None = None) -> dict:
+    """Score the requested day with strictly earlier reference observations.
+
+    An explicit sleep target must be finite and between 4 and 12 hours.
+    Descriptive baselines are prior medians, even when too sparse for scoring.
+    Deltas and directions are measured minus baseline, in the original unit.
+    Missing or invalid observations are omitted from reference statistics.
+    Scores range from 0 to 100. Components report their scoring weights, and
+    floats are rounded to four decimal places when returned.
+    """
+    if not isinstance(kind, str) or kind not in HIGHER_MEANS:
+        raise ValueError(f"Unknown daily analytics kind: {kind!r}")
+    if target_hours is not None and not 4 <= target_hours <= 12:
+        raise ValueError("target_hours must be between 4 and 12")
+
+    if kind == "sleep":
+        result = _sleep(rows, day, target_hours)
+    elif kind == "recovery":
+        result = _recovery(rows, day, target_hours)
+    else:
+        result = _strain(rows, day)
+
+    available = result["score"] is not None
+    return _round_output({
+        "kind": kind,
+        "day": day.isoformat(),
+        "estimated": available,
+        "confidence": "limited" if available else "unavailable",
+        "score_range": [0, 100],
+        "higher_means": HIGHER_MEANS[kind],
+        **result,
+    })
+
+
+def _round_output(value):
+    if isinstance(value, dict):
+        return {key: _round_output(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_round_output(item) for item in value]
+    if isinstance(value, float):
+        return round(value, 4) or 0.0
+    return value
+
+
+def _value(row, key):
+    value = row.get(key)
+    if value is None or not isfinite(value) or value < 0:
+        return None
+    if key in ("heart_rate_variability", "resting_heart_rate") and value == 0:
+        return None
+    return value
+
+
+def _history(rows, day, key, start=1, stop=PRIOR_DAYS + 1):
+    offsets = range(start, min(stop, day.toordinal()))
+    return [
+        value
+        for offset in offsets
+        if (value := _value(rows.get(day - timedelta(days=offset), {}), key))
+        is not None
+    ]
+
+
+def _difference(value, baseline):
+    if value is None or baseline is None:
+        return {"delta": None, "direction": None}
+    delta = value - baseline
+    direction = "above" if delta > 0 else "below" if delta < 0 else "unchanged"
+    return {"delta": delta, "direction": direction}
+
+
+def _comparison(value, unit, prior):
+    baseline = median(prior) if prior else None
+    return {
+        "value": value,
+        "unit": unit,
+        "missing": value is None,
+        "prior_n": len(prior),
+        "baseline": baseline,
+        **_difference(value, baseline),
+    }
+
+
+def _sleep_target(prior, explicit):
+    if explicit is not None:
+        return {"value": explicit, "unit": "h", "source": "explicit", "estimated": False}
+    if len(prior) >= MIN_PRIOR:
+        target = min(9.0, max(7.0, quantiles(prior, n=4, method="inclusive")[2]))
+        source = "prior_q75"
+    else:
+        target, source = 8.0, "adult_default"
+    return {"value": target, "unit": "h", "source": source, "estimated": True}
+
+
+def _sleep_snapshot(rows, day, explicit):
+    row = rows.get(day, {})
+    hours = _value(row, "sleep")
+    in_bed = _value(row, "in_bed")
+    prior = _history(rows, day, "sleep")
+    target = _sleep_target(prior, explicit)
+    duration = efficiency = score = None
+    duration_weight = efficiency_weight = 0
+    if hours is not None:
+        duration = 100 * min(hours / target["value"], 1)
+        score = duration
+        duration_weight = 1
+        if in_bed and hours <= in_bed:
+            efficiency = 100 * (hours / in_bed)
+            duration_weight, efficiency_weight = 0.85, 0.15
+            score = duration_weight * duration + efficiency_weight * efficiency
+
+    return {
+        "score": score,
+        "target": target,
+        "components": {
+            "sleep": {
+                **_comparison(hours, "h", prior),
+                "score": duration,
+                "weight": duration_weight,
+            },
+            "efficiency": {
+                "value": efficiency,
+                "unit": "%",
+                "missing": efficiency is None,
+                "weight": efficiency_weight,
+            },
+        },
+    }
+
+
+def _timing_consistency(rows, day):
+    nights = [
+        rows.get(day - timedelta(days=offset), {})
+        for offset in range(min(14, day.toordinal()))
+    ]
+    result = {"unit": "min"}
+    for label in ("night_start", "night_end"):
+        values = [_value(night, f"{label}_min") for night in nights]
+        changes = []
+        for current, previous in zip(values, values[1:]):
+            if current is None or previous is None or max(current, previous) >= 1440:
+                continue
+            change = abs(current - previous)
+            changes.append(min(change, 1440 - change))
+        result[label] = {
+            "median_change": median(changes) if len(changes) >= 5 else None,
+            "pair_n": len(changes),
+        }
+    return result
+
+
+def _sleep(rows, day, explicit):
+    result = _sleep_snapshot(rows, day, explicit)
+    deficits = []
+    for offset in range(min(7, day.toordinal())):
+        night = day - timedelta(days=offset)
+        hours = _value(rows.get(night, {}), "sleep")
+        if hours is not None:
+            prior = _history(rows, night, "sleep")
+            target = _sleep_target(prior, explicit)["value"]
+            deficits.append(max(target - hours, 0.0))
+
+    row = rows.get(day, {})
+    details = {key: _value(row, key) for key in ("in_bed", "awake", "deep", "rem", "core")}
+    missing = [key for key, data in result["components"].items() if data["missing"]]
+    missing.extend(key for key, value in details.items() if value is None)
+    return {
+        **result,
+        "details": {"unit": "h", **details},
+        "timing_consistency_14d": _timing_consistency(rows, day),
+        "shortfall_7d": {
+            "value": sum(deficits) if deficits else None,
+            "unit": "h",
+            "observed_n": len(deficits),
+            "missing_n": 7 - len(deficits),
+        },
+        "quality": {"missing": missing, "prior_window_days": PRIOR_DAYS},
+    }
+
+
+def _recovery(rows, day, explicit):
+    row = rows.get(day, {})
+    components = {}
+    signal_scores = []
+    insufficient = []
+    for metric, unit, floor in (
+        ("heart_rate_variability", "ms", 0.10),
+        ("resting_heart_rate", "bpm", 2.0),
+    ):
+        value = _value(row, metric)
+        prior = _history(rows, day, metric)
+        component = _comparison(value, unit, prior)
+        score = None
+        if len(prior) < MIN_PRIOR:
+            insufficient.append(metric)
+        elif value is not None:
+            if metric == "heart_rate_variability":
+                transformed = [log(item) for item in prior]
+                current = log(value)
+            else:
+                transformed = [-item for item in prior]
+                current = -value
+            center = median(transformed)
+            mad = median(abs(item - center) for item in transformed)
+            z = (current - center) / max(1.4826 * mad, floor)
+            score = 50 + 50 * tanh(z / 2)
+            signal_scores.append(score)
+        components[metric] = {**component, "score": score}
+    components["heart_rate_variability"]["measurement"] = "apple_health_daily_sdnn"
+    weight = 1 / len(signal_scores) if signal_scores else 0
+    for component in components.values():
+        component["weight"] = weight if component["score"] is not None else 0
+
+    sleep = _sleep_snapshot(rows, day, explicit)
+    components["sleep"] = {
+        **sleep["components"]["sleep"],
+        "score": sleep["score"],
+        "weight": 0,
+        "target": sleep["target"],
+        "role": "context",
+    }
+    return {
+        "score": mean(signal_scores) if signal_scores else None,
+        "components": components,
+        "quality": {
+            "missing": [key for key, data in components.items() if data["missing"]],
+            "insufficient_history": insufficient,
+            "eligible_signals": len(signal_scores),
+            "prior_window_days": PRIOR_DAYS,
+        },
+    }
+
+
+def _strain(rows, day):
+    row = rows.get(day, {})
+    candidates = {}
+    for metric, unit in (("exercise_minutes", "min"), ("active_energy", "kcal")):
+        value = _value(row, metric)
+        prior = _history(rows, day, metric)
+        score = None
+        if value is not None and len(prior) >= MIN_PRIOR:
+            if value == 0:
+                score = 0.0
+            else:
+                below = sum(item < value for item in prior)
+                tied = sum(item == value for item in prior)
+                score = 100 * (below + 0.5 * tied) / len(prior)
+        candidates[metric] = {**_comparison(value, unit, prior), "score": score}
+
+    metric = max(
+        candidates,
+        key=lambda key: (candidates[key]["score"] is not None, not candidates[key]["missing"]),
+    )
+    selected = candidates[metric]
+    recent = _history(rows, day, metric, 0, 7)
+    earlier = _history(rows, day, metric, 7, 28)
+    recent_mean = mean(recent) if recent else None
+    earlier_mean = mean(earlier) if earlier else None
+    return {
+        "score": selected["score"],
+        "metric": metric,
+        "components": {metric: {**selected, "weight": 1}},
+        "comparison_7d_vs_prior_21d": {
+            "unit": f"{selected['unit']}/day",
+            "recent_7d": {
+                "mean": recent_mean,
+                "observed_n": len(recent),
+                "missing_n": 7 - len(recent),
+            },
+            "prior_21d": {
+                "mean": earlier_mean,
+                "observed_n": len(earlier),
+                "missing_n": 21 - len(earlier),
+            },
+            **_difference(recent_mean, earlier_mean),
+        },
+        "quality": {
+            "missing": [key for key, data in candidates.items() if data["missing"]],
+            "insufficient_history": [metric] if selected["prior_n"] < MIN_PRIOR else [],
+            "prior_window_days": PRIOR_DAYS,
+        },
+    }

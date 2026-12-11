@@ -1,0 +1,19 @@
+manifest_version: 2
+name: hermes-health-analytics
+version: "0.1.0"
+kind: standalone
+description: On-demand analytics for Apple Health data shared with Hermes through Mobile or Conduit.
+requires_hermes: ">=0.23.6"
+requires_plugins:
+  - id: hermes-mobile-app-connector
+    version_range: ">=2.0.3"
+config_schema:
+  source:
+    type: str
+    default: mobile
+    enum: [mobile, conduit]
+    description: >-
+      Health data source for this profile. Use mobile for Hermes Mobile (the default)
+      or conduit for Conduit. Reload the plugin after changing the source.
+provides_tools:
+  - health_analytics

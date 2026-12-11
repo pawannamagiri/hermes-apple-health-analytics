@@ -1,0 +1,53 @@
+name: CI
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  unittest:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ['3.11', '3.14']
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: python -m unittest discover -s tests -v
+
+  hermes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: plugin
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: NousResearch/hermes-agent
+          ref: refs/tags/v1.0.1
+          path: hermes-source
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.14'
+      - name: Install the pinned Hermes revision
+        run: |
+          test "$(git -C hermes-source rev-parse HEAD)" = 1432f26bd6df5474ce36fb3c77acf4555de283c7
+          export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/hermes-venv"
+          printf 'UV_PROJECT_ENVIRONMENT=%s\nHERMES_HOME=%s\n' \
+            "$UV_PROJECT_ENVIRONMENT" "$RUNNER_TEMP/hermes-home" >> "$GITHUB_ENV"
+          python -m pip install uv==0.13.5
+          uv sync --project hermes-source --frozen --no-dev --python "$(command -v python)"
+      - name: Validate the plugin
+        working-directory: plugin
+        run: '"$UV_PROJECT_ENVIRONMENT/bin/hermes" plugins validate .'
+      - name: Discover the plugin and dispatch a synthetic trend
+        working-directory: plugin
+        run: '"$UV_PROJECT_ENVIRONMENT/bin/python" -m unittest discover -s tests -p test_hermes_smoke.py -v'

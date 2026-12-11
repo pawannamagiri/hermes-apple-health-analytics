@@ -1,0 +1,177 @@
+import json
+import unittest
+from datetime import date, timedelta
+from math import exp, tanh
+
+from health_analytics.scores import daily
+
+
+DAY = date(2025, 1, 31)
+
+
+def ago(days):
+    return DAY - timedelta(days=days)
+
+
+class DailyScoresTests(unittest.TestCase):
+    def test_sleep_uses_only_duration_and_valid_efficiency(self):
+        rows = {DAY: {"sleep": 6.0, "in_bed": 7.5, "awake": 1.5, "deep": 2.0, "core": 5.0}}
+        result = daily("sleep", rows, DAY, target_hours=8.0)
+        self.assertAlmostEqual(result["score"], 0.85 * 75 + 0.15 * 80)
+        self.assertEqual(result["score_range"], [0, 100])
+        self.assertEqual(result["higher_means"], "greater sleep adequacy")
+        self.assertEqual(result["components"]["sleep"]["weight"], 0.85)
+        self.assertEqual(result["components"]["efficiency"]["value"], 80.0)
+        self.assertEqual(result["components"]["efficiency"]["weight"], 0.15)
+        self.assertEqual(result["details"]["deep"], 2.0)
+        self.assertFalse(result["target"]["estimated"])
+
+        rows[DAY]["in_bed"] = 5.0
+        result = daily("sleep", rows, DAY, target_hours=8.0)
+        self.assertEqual(result["score"], 75.0)
+        self.assertEqual(result["components"]["sleep"]["weight"], 1)
+        self.assertEqual(result["components"]["efficiency"]["weight"], 0)
+        self.assertIn("efficiency", result["quality"]["missing"])
+        rows[DAY]["sleep"] = 10.0
+        self.assertEqual(daily("sleep", rows, DAY, 8.0)["score"], 100.0)
+        with self.assertRaises(ValueError):
+            daily("sleep", rows, DAY, target_hours=3.0)
+
+    def test_sleep_target_uses_bounded_inclusive_prior_quantile(self):
+        for prior, expected in (
+            ([7.0] * 10 + [8.0] + [9.0] * 3, 7.75),
+            ([6.0] * 14, 7.0),
+            ([10.0] * 14, 9.0),
+        ):
+            with self.subTest(expected=expected):
+                rows = {ago(offset): {"sleep": value} for offset, value in enumerate(prior, 1)}
+                rows[DAY] = {"sleep": 12.0}
+                result = daily("sleep", rows, DAY)
+                self.assertEqual(result["target"]["value"], expected)
+                self.assertEqual(result["components"]["sleep"]["prior_n"], 14)
+                self.assertEqual(result["components"]["sleep"]["direction"], "above")
+
+    def test_sleep_shortfall_uses_each_nights_prior_and_keeps_missing_days(self):
+        rows = {ago(offset): {"sleep": 9.0} for offset in range(21, 35)}
+        rows[ago(6)] = {"sleep": 7.0}
+        rows[DAY] = {"sleep": 12.0}
+        result = daily("sleep", rows, DAY)
+        self.assertEqual(result["target"]["source"], "adult_default")
+        self.assertEqual(result["shortfall_7d"], {
+            "value": 2.0,
+            "unit": "h",
+            "observed_n": 2,
+            "missing_n": 5,
+        })
+        rows[ago(-1)] = {"sleep": 1.0}
+        self.assertEqual(daily("sleep", rows, DAY), result)
+
+    def test_sleep_timing_consistency_wraps_midnight_and_requires_adjacent_pairs(self):
+        rows = {
+            ago(offset): {"night_start_min": start}
+            for offset, start in enumerate((5, 1435, 15, 1425, 25, 1415))
+        }
+        for offset in range(5):
+            rows[ago(offset)]["night_end_min"] = 360 + offset
+        rows[DAY]["sleep"] = 6.0
+        rows[ago(6)] = {"night_start_min": 1440, "night_end_min": 0}
+        for offset in (-1, 7, 13, 14):
+            rows[ago(offset)] = {"night_start_min": 0}
+
+        result = daily("sleep", rows, DAY, target_hours=8.0)
+        self.assertEqual(result["score"], 75.0)
+        self.assertEqual(result["timing_consistency_14d"], {
+            "unit": "min",
+            "night_start": {"median_change": 30, "pair_n": 5},
+            "night_end": {"median_change": None, "pair_n": 4},
+        })
+
+    def test_recovery_equal_signal_weights_inverse_rhr_and_log_hrv_floors(self):
+        rows = {
+            ago(offset): {"heart_rate_variability": 40.0, "resting_heart_rate": 60.0}
+            for offset in range(1, 15)
+        }
+        rows[DAY] = {"heart_rate_variability": 40.0, "resting_heart_rate": 60.0, "sleep": 3.0}
+        self.assertEqual(daily("recovery", rows, DAY)["score"], 50.0)
+        rows[DAY].update(heart_rate_variability=40.0 * exp(0.1), resting_heart_rate=56.0)
+        result = daily("recovery", rows, DAY)
+        self.assertEqual(result["score"], round(50 + 25 * (tanh(0.5) + tanh(1.0)), 4))
+        self.assertEqual(result["higher_means"], "more favorable recovery signals relative to personal history")
+        self.assertEqual(result["components"]["heart_rate_variability"]["weight"], 0.5)
+        self.assertEqual(result["components"]["resting_heart_rate"]["direction"], "below")
+        self.assertEqual(result["components"]["resting_heart_rate"]["weight"], 0.5)
+        self.assertEqual(result["components"]["sleep"]["role"], "context")
+        self.assertEqual(result["components"]["sleep"]["weight"], 0)
+        self.assertEqual(result["quality"]["eligible_signals"], 2)
+
+    def test_recovery_requires_history_per_signal_and_never_uses_sleep_alone(self):
+        rows = {
+            ago(offset): {"heart_rate_variability": 40.0, "resting_heart_rate": 60.0}
+            for offset in range(1, 15)
+        }
+        rows[ago(14)]["heart_rate_variability"] = 0.0
+        rows[DAY] = {"heart_rate_variability": 80.0, "resting_heart_rate": 60.0, "sleep": 8.0}
+        result = daily("recovery", rows, DAY)
+        self.assertEqual(result["score"], 50.0)
+        self.assertEqual(result["confidence"], "limited")
+        self.assertEqual(result["quality"]["insufficient_history"], ["heart_rate_variability"])
+        self.assertEqual(result["quality"]["eligible_signals"], 1)
+        self.assertEqual(result["components"]["heart_rate_variability"]["weight"], 0)
+        self.assertEqual(result["components"]["resting_heart_rate"]["weight"], 1)
+        rows[DAY]["resting_heart_rate"] = float("nan")
+        result = daily("recovery", rows, DAY)
+        self.assertIsNone(result["score"])
+        self.assertIn("resting_heart_rate", result["quality"]["missing"])
+        json.dumps(result, allow_nan=False)
+
+    def test_strain_prefers_minutes_and_handles_flat_history_and_zero(self):
+        rows = {
+            ago(offset): {"exercise_minutes": 30.0, "active_energy": 500.0}
+            for offset in range(1, 15)
+        }
+        for minutes, score in ((30.0, 50.0), (40.0, 100.0), (0.0, 0.0)):
+            with self.subTest(minutes=minutes):
+                rows[DAY] = {"exercise_minutes": minutes, "active_energy": 1000.0}
+                result = daily("strain", rows, DAY)
+                self.assertEqual(result["metric"], "exercise_minutes")
+                self.assertEqual(result["score"], score)
+                self.assertEqual(result["components"]["exercise_minutes"]["weight"], 1)
+        sparse_zero = daily("strain", {DAY: {"exercise_minutes": 0.0}}, DAY)
+        self.assertIsNone(sparse_zero["score"])
+        self.assertEqual(sparse_zero["components"]["exercise_minutes"]["value"], 0.0)
+        self.assertFalse(sparse_zero["components"]["exercise_minutes"]["missing"])
+        self.assertIsNone(daily("strain", {DAY: {"exercise_minutes": 1.0}}, DAY)["score"])
+
+    def test_strain_fallback_reports_disjoint_calendar_windows_and_coverage(self):
+        rows = {ago(offset): {"active_energy": 200.0} for offset in range(7, 20)}
+        rows[ago(28)] = {"active_energy": 900.0}
+        rows[ago(6)] = {"active_energy": 400.0}
+        rows[DAY] = {"exercise_minutes": 20.0, "active_energy": 600.0}
+        rows[ago(-1)] = {"active_energy": 1000.0}
+        result = daily("strain", rows, DAY)
+        self.assertEqual(result["metric"], "active_energy")
+        self.assertEqual(result["higher_means"], "higher activity volume relative to personal history")
+        self.assertEqual(result["components"]["active_energy"]["prior_n"], 15)
+        self.assertEqual(result["score"], round(100 * 14 / 15, 4))
+        comparison = result["comparison_7d_vs_prior_21d"]
+        self.assertEqual(comparison["unit"], "kcal/day")
+        self.assertEqual(comparison["recent_7d"], {"mean": 500.0, "observed_n": 2, "missing_n": 5})
+        self.assertEqual(comparison["prior_21d"], {"mean": 200.0, "observed_n": 13, "missing_n": 8})
+        self.assertEqual(comparison["delta"], 300.0)
+
+    def test_output_rounding_preserves_full_precision_for_rank_and_comparisons(self):
+        rows = {ago(offset): {"exercise_minutes": 7.12341} for offset in range(1, 15)}
+        rows[ago(6)]["exercise_minutes"] = 8.0
+        rows[DAY] = {"exercise_minutes": 7.12344}
+
+        result = daily("strain", rows, DAY)
+        component = result["components"]["exercise_minutes"]
+        self.assertEqual(result["score"], 92.8571)
+        self.assertEqual(component["value"], 7.1234)
+        self.assertEqual(component["baseline"], 7.1234)
+        self.assertEqual(component["delta"], 0.0)
+        self.assertEqual(component["direction"], "above")
+        comparison = result["comparison_7d_vs_prior_21d"]
+        self.assertEqual(comparison["recent_7d"]["mean"], 7.2486)
+        self.assertEqual(comparison["prior_21d"]["mean"], 7.1234)
+        self.assertEqual(comparison["delta"], 0.1252)
