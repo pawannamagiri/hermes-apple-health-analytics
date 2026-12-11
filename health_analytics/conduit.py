@@ -3,7 +3,7 @@
 import json
 import re
 from collections import Counter
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .history import history
@@ -24,6 +24,7 @@ _METRICS = {
     "exercise_minutes": ("activity", "daily", "exercise_time", "min"),
     "active_energy": ("activity", "daily", "active_energy", "kcal"),
     "steps": ("activity", "daily", "steps", "count"),
+    "heart_rate": ("heart", "hourly", "heart_rate", "count/min"),
     "heart_rate_variability": ("heart", "daily", "heart_rate_variability", "ms"),
     "resting_heart_rate": ("heart", "daily", "resting_heart_rate", "count/min"),
     "respiratory_rate": ("vitals", "daily", "respiratory_rate", "count/min"),
@@ -82,11 +83,11 @@ def _sync(value):
     return _timestamp(value.partition(" ")[0]) if isinstance(value, str) else None
 
 
-def _select(overview, selected, wanted):
+def _select(overview, selected, wanted, *, require_all=False, missing_categories=None):
     devices = overview.get("devices")
     if not isinstance(devices, list):
         raise AnalyticsError("invalid_response")
-    choices, seen = [], set()
+    candidates, seen = [], set()
     for device in devices:
         device_id = device.get("id") if isinstance(device, dict) else None
         if not isinstance(device_id, str) or not device_id.strip() or device_id in seen:
@@ -98,9 +99,17 @@ def _select(overview, selected, wanted):
         if not isinstance(categories, list) or not all(isinstance(category, str) for category in categories):
             raise AnalyticsError("invalid_response")
         metrics = [metric for metric in wanted if _METRICS[metric][0] in categories]
-        if metrics:
-            choices.append((device, metrics))
+        candidates.append((device, metrics))
+    choices = [
+        (device, metrics) for device, metrics in candidates
+        if metrics and (not require_all or len(metrics) == len(wanted))
+    ]
     if not choices:
+        if missing_categories is not None and len(candidates) == 1:
+            device, metrics = candidates[0]
+            if metrics:
+                _check_profile(device)
+                missing_categories[:] = [metric for metric in wanted if metric not in metrics]
         raise AnalyticsError("no_health_access", "unavailable")
     if len(choices) > 1:
         raise AnalyticsError("ambiguous_device", "unavailable")
@@ -109,7 +118,19 @@ def _select(overview, selected, wanted):
     return device, metrics
 
 
-def _dated_rows(response, field, key, query, flags):
+def _read(ctx, session_id, action, device, synced, dates, **options):
+    query = {"action": action, "device": device["id"], **dates, **options}
+    response = _dispatch(ctx, session_id, query)
+    if (
+        response.get("device") != device["name"] or response.get("device_id", device["id"]) != device["id"]
+        or _sync(response.get("last_sync")) != synced
+        or any(response.get(key) != value for key, value in dates.items())
+    ):
+        raise AnalyticsError("request_mismatch", "unavailable")
+    return response
+
+
+def _scoped_dates(response, field, key, dates):
     entries = response.get(field)
     if not isinstance(entries, list):
         raise AnalyticsError("invalid_response")
@@ -122,16 +143,21 @@ def _dated_rows(response, field, key, query, flags):
                 raise ValueError
         except (ValueError, TypeError):
             raise AnalyticsError("invalid_response") from None
-        if not query["from"] <= value <= query["to"]:
+        if not dates["from"] <= value <= dates["to"]:
             raise AnalyticsError("request_mismatch", "unavailable")
         dated.append((day, entry))
+    return dated
+
+
+def _dated_rows(response, field, key, dates, flags):
+    dated = _scoped_dates(response, field, key, dates)
     counts = Counter(day for day, _ in dated)
     if any(count > 1 for count in counts.values()):
         flags.add("duplicate_sleep_date" if field == "nights" else "duplicate_bucket_date")
     return ((day, entry) for day, entry in dated if counts[day] == 1)
 
 
-def _daily_rows(response, query, metrics, rows, flags):
+def _daily_rows(response, dates, metrics, rows, flags):
     units = response.get("units")
     if not isinstance(units, dict):
         raise AnalyticsError("invalid_response")
@@ -142,7 +168,7 @@ def _daily_rows(response, query, metrics, rows, flags):
             valid[metric] = field
         else:
             flags.add("invalid_metric_unit")
-    for day, entry in _dated_rows(response, "days", "date", query, flags):
+    for day, entry in _dated_rows(response, "days", "date", dates, flags):
         for metric, field in valid.items():
             value = entry.get(field)
             if value is not None and metric not in _TOTALS:
@@ -176,8 +202,8 @@ def _sleep_clocks(entry, day, zone, cutoff, asleep):
     return {"night_start_min": _clock_minutes(local_start), "night_end_min": _clock_minutes(local_end)}
 
 
-def _sleep_rows(response, query, rows, flags, *, zone, cutoff, include_timing):
-    nights = _dated_rows(response, "nights", "night_ending", query, flags)
+def _sleep_rows(response, dates, rows, flags, *, zone, cutoff, include_timing):
+    nights = _dated_rows(response, "nights", "night_ending", dates, flags)
     if response.get("unit") != "min":
         flags.add("invalid_sleep_unit")
         return
@@ -213,6 +239,63 @@ def _sleep_rows(response, query, rows, flags, *, zone, cutoff, include_timing):
         measured = {key: value for key, value in values.items() if value is not None}
         if measured:
             rows.setdefault(day, {}).update(measured)
+
+
+def _dip_nights(response, dates, zone):
+    if response.get("unit") != "min":
+        raise AnalyticsError("invalid_sleep_unit")
+    nights = []
+    for wake_day, entry in _scoped_dates(response, "nights", "night_ending", dates):
+        start, end = entry.get("bedtime"), entry.get("wake_time")
+        minutes = entry.get("asleep")
+        wake = _timestamp(end)
+        if wake is None or _timestamp(start) is None or type(minutes) not in (int, float):
+            raise AnalyticsError("sleep_windows_unavailable", "unavailable")
+        try:
+            end_day = wake.astimezone(zone).date()
+            asleep_hours = minutes / 60
+        except (ValueError, OverflowError):
+            raise AnalyticsError("sleep_windows_unavailable", "unavailable") from None
+        if end_day != wake_day:
+            raise AnalyticsError("request_mismatch", "unavailable")
+        nights.append({"start": start, "end": end, "asleep_hours": asleep_hours})
+    return nights
+
+
+def _hourly_heart_rate(response, day, zone):
+    _, _, field, unit = _METRICS["heart_rate"]
+    units, hours = response.get("units"), response.get("hours")
+    if not isinstance(units, dict) or units.get(field) != unit:
+        raise AnalyticsError("invalid_metric_unit")
+    if not isinstance(hours, list):
+        raise AnalyticsError("invalid_response")
+    hourly = {}
+    for entry in hours:
+        clock = entry.get("hour") if isinstance(entry, dict) else None
+        if not isinstance(clock, str) or not re.fullmatch(r"(?:[01][0-9]|2[0-3]):00", clock):
+            raise AnalyticsError("invalid_response")
+        local = datetime.combine(day, time(int(clock[:2])), zone)
+        if local.utcoffset() != local.replace(fold=1).utcoffset():
+            raise AnalyticsError("invalid_response")
+        try:
+            start = local.astimezone(UTC)
+        except (ValueError, OverflowError):
+            raise AnalyticsError("invalid_response") from None
+        if start in hourly:
+            raise AnalyticsError("invalid_response")
+        aggregate = entry.get(field)
+        avg = aggregate.get("avg") if isinstance(aggregate, dict) else None
+        hourly[start] = avg if type(avg) in (int, float) else None
+    return hourly
+
+
+def _read_hourly_heart_rate(ctx, session_id, device, synced, days, zone):
+    hourly = {}
+    for day in days:
+        dates = {"date": day.isoformat()}
+        response = _read(ctx, session_id, "hourly", device, synced, dates, metrics=["heart_rate"])
+        hourly.update(_hourly_heart_rate(response, day, zone))
+    return hourly
 
 
 def _workout_summary(entry):
@@ -258,10 +341,14 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     _authorize(ctx, session_id)
     args = _with_sleep_goal(ctx, args)
     kind = args["kind"]
+    is_dip = kind == "heart_rate_dip"
     wanted = _wanted_metrics(args)
     envelope["missing_categories"] = list(wanted)
     overview = _dispatch(ctx, session_id, {"action": "overview"})
-    device, metrics = _select(overview, args.get("device_id"), wanted)
+    device, metrics = _select(
+        overview, args.get("device_id"), wanted, require_all=is_dip,
+        missing_categories=envelope["missing_categories"] if is_dip else None,
+    )
     name, synced = device.get("name"), _sync(device.get("last_sync"))
     if not isinstance(name, str) or not name.strip() or synced is None:
         raise AnalyticsError("invalid_response")
@@ -314,21 +401,19 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
             continue
         action_first = day - timedelta(days=_lookback(args, requested))
         dates = {"from": action_first.isoformat(), "to": last}
-        query = {"action": action, "device": device["id"], **dates}
+        options = {"metrics": [_METRICS[metric][2] for metric in requested]} if action == "daily" else {}
+        response = _read(ctx, session_id, action, device, synced, dates, **options)
         if action == "daily":
-            query["metrics"] = [_METRICS[metric][2] for metric in requested]
-        response = _dispatch(ctx, session_id, query)
-        if (
-            response.get("device") != name or response.get("device_id", device["id"]) != device["id"]
-            or _sync(response.get("last_sync")) != synced
-            or any(response.get(key) != value for key, value in dates.items())
-        ):
-            raise AnalyticsError("request_mismatch", "unavailable")
-        if action == "daily":
-            _daily_rows(response, query, requested, rows, flags)
+            _daily_rows(response, dates, requested, rows, flags)
+        elif action == "sleep" and is_dip:
+            from .dip import heart_rate_dip, windows
+
+            bounds = windows(_dip_nights(response, dates, device_zone), day, device_zone, cutoff)
+            hourly = _read_hourly_heart_rate(ctx, session_id, device, synced, (first, day), device_zone)
+            data = heart_rate_dip(bounds, hourly, device_zone)
         elif action == "sleep":
             _sleep_rows(
-                response, query, rows, flags, zone=device_zone, cutoff=cutoff, include_timing=kind == "sleep",
+                response, dates, rows, flags, zone=device_zone, cutoff=cutoff, include_timing=kind == "sleep",
             )
         elif kind == "workouts":
             data = _workouts(response, day, device_zone, cutoff, observed)
@@ -341,7 +426,9 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
             )
 
     # Conduit resolves which profile it reads on every call.
-    current, current_metrics = _select(_dispatch(ctx, session_id, {"action": "overview"}), args.get("device_id"), wanted)
+    current, current_metrics = _select(
+        _dispatch(ctx, session_id, {"action": "overview"}), args.get("device_id"), wanted, require_all=is_dip,
+    )
     if (
         any(current.get(key) != device[key] for key in ("id", "name", "time_zone"))
         or current_metrics != metrics or _sync(current.get("last_sync")) != synced
@@ -350,7 +437,7 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
 
     if kind in HISTORY_KINDS:
         data = history(kind, rows, day, args.get("days", 28), args.get("metric"), args.get("series", False))
-    elif kind != "workouts":
+    elif kind not in ("workouts", "heart_rate_dip"):
         data = _daily_analytics(args, rows, day, sessions=sessions, complete=complete)
     envelope["provenance"]["metrics"] = metrics
     envelope.update(status="ok", data=data, quality_flags=sorted(flags))

@@ -17,6 +17,8 @@ DEVICE_ID = "synthetic-device"
 DEVICE_NAME = "private device name"
 SESSION = "synthetic-session"
 ZONE = ZoneInfo("America/Chicago")
+DIP_DAY = date(2026, 3, 7)
+DIP_PRIOR = (DIP_DAY - timedelta(days=1)).isoformat()
 
 
 def device(*categories, **changes):
@@ -57,12 +59,36 @@ class Conduit:
         if action == "overview":
             response = self.after if len(self.calls) > 1 and self.after is not None else self.overview
         else:
+            if action == "hourly":
+                dates = {"date": query["date"]}
+                content = self.responses[action][query["date"]]
+            else:
+                dates = {"from": query["from"], "to": query["to"]}
+                content = self.responses[action]
             response = {
                 "ok": True, "device": selected["name"],
                 "last_sync": selected["last_sync"].split()[0] + " (59 min ago)",
-                "from": query["from"], "to": query["to"], **self.responses[action],
+                **dates, **content,
             }
         return json.dumps(response)
+
+
+def dip_conduit(*devices):
+    ctx = Conduit(*devices)
+    ctx.responses["sleep"] = {"unit": "min", "nights": [
+        {"night_ending": DIP_PRIOR, "bedtime": "2026-03-05T22:00:00-06:00",
+         "wake_time": "2026-03-06T06:00:00-06:00", "asleep": 450},
+        {"night_ending": DIP_DAY.isoformat(), "bedtime": "2026-03-06T22:00:00-06:00",
+         "wake_time": "2026-03-07T06:00:00-06:00", "asleep": 450},
+    ]}
+    ctx.responses["hourly"] = {}
+    for day, start, stop in ((DIP_PRIOR, 6, 24), (DIP_DAY.isoformat(), 0, 6)):
+        hours = []
+        for hour in range(start, stop):
+            bpm = 75 if day == DIP_PRIOR and hour < 22 else 60
+            hours.append({"hour": f"{hour:02d}:00", "heart_rate": {"avg": bpm, "min": bpm - 5, "max": bpm + 5}})
+        ctx.responses["hourly"][day] = {"units": {"heart_rate": "count/min"}, "hours": hours}
+    return ctx
 
 
 class ConduitTests(unittest.TestCase):
@@ -265,6 +291,93 @@ class ConduitTests(unittest.TestCase):
                 })
                 if expected is not None:
                     self.assertIs(type(continuity["awake_segments"]["value"]), int)
+
+    def test_heart_rate_dip_reads_only_two_nights_and_two_hourly_summaries(self):
+        ctx = dip_conduit(device("sleep", "heart", "activity", "vitals"), device("sleep", id="sleep-only"))
+        with patch("health_analytics.mobile._now", return_value=NOW):
+            raw = health_analytics(ctx, {"kind": "heart_rate_dip", "date": DIP_DAY.isoformat()}, session_id=SESSION)
+        result = json.loads(raw)
+        self.assertEqual(result["status"], "ok", result)
+        self.assert_actions(ctx, "overview", "sleep", "hourly", "hourly", "overview")
+        self.assertEqual([call[2] for call in ctx.calls[1:-1]], [
+            {"action": "sleep", "device": DEVICE_ID, "from": DIP_PRIOR, "to": DIP_DAY.isoformat()},
+            *({"action": "hourly", "device": DEVICE_ID, "date": day, "metrics": ["heart_rate"]}
+              for day in (DIP_PRIOR, DIP_DAY.isoformat())),
+        ])
+        self.assertEqual(result["range"]["start_date"], DIP_PRIOR)
+        self.assertEqual(result["range"]["timezone"], ZONE.key)
+        self.assertEqual(result["provenance"]["metrics"], ["sleep", "heart_rate"])
+        data = result["data"]
+        self.assertEqual((data["value"], data["unit"]), (20, "%"))
+        for window, mean, hours in (("waking", 75, 16), ("night", 60, 8)):
+            part = data[window]
+            self.assertEqual((part["mean_bpm"], part["observed_hours"], part["eligible_hours"]), (mean, hours, hours))
+            self.assertLessEqual(part["minimum_hours"], hours)
+        for private in (DEVICE_ID, DEVICE_NAME, "2026-03-06T22:00:00-06:00"):
+            self.assertNotIn(private, raw)
+
+    def test_heart_rate_dip_requires_both_grants_on_one_device_and_rechecks(self):
+        for devices, options, code, missing in (
+            ((device("sleep"),), {}, "no_health_access", ["heart_rate"]),
+            ((device("heart"),), {}, "no_health_access", ["sleep"]),
+            ((device("sleep"), device("sleep", "heart", id="other")), {"device_id": DEVICE_ID},
+             "no_health_access", ["heart_rate"]),
+            ((device("sleep"), device("heart", id="other")), {}, "no_health_access", ["sleep", "heart_rate"]),
+            ((device("sleep", owner="private owner"),), {}, "conduit_cross_profile", ["sleep", "heart_rate"]),
+        ):
+            with self.subTest(devices=devices, options=options):
+                ctx = Conduit(*devices)
+                with patch("health_analytics.mobile._now", return_value=NOW):
+                    result = json.loads(health_analytics(
+                        ctx, {"kind": "heart_rate_dip", "date": DIP_DAY.isoformat(), **options}, session_id=SESSION,
+                    ))
+                self.assertEqual((result["status"], result["code"]), ("unavailable", code))
+                self.assertEqual(result["missing_categories"], missing)
+                self.assert_actions(ctx, "overview")
+
+        ctx = dip_conduit(device("sleep", "heart"))
+        ctx.after = {"ok": True, "devices": [device("sleep")]}
+        with patch("health_analytics.mobile._now", return_value=NOW):
+            result = json.loads(health_analytics(
+                ctx, {"kind": "heart_rate_dip", "date": DIP_DAY.isoformat()}, session_id=SESSION,
+            ))
+        self.assert_actions(ctx, "overview", "sleep", "hourly", "hourly", "overview")
+        self.assertEqual(result["status"], "unavailable")
+        self.assertIsNone(result["data"])
+        self.assertEqual(result["provenance"]["metrics"], [])
+
+    def test_heart_rate_dip_stops_before_hourly_reads_for_unusable_sleep(self):
+        for problem in ("unit", "local date", "duplicate", "missing", "cutoff"):
+            with self.subTest(problem=problem):
+                ctx = dip_conduit(device("sleep", "heart"))
+                sleep = ctx.responses["sleep"]
+                if problem == "unit":
+                    sleep["unit"] = "h"
+                elif problem == "local date":
+                    sleep["nights"][1]["wake_time"] = "2026-03-07T05:30:00Z"
+                elif problem == "duplicate":
+                    sleep["nights"].append(deepcopy(sleep["nights"][1]))
+                elif problem == "missing":
+                    sleep["nights"].pop()
+                else:
+                    ctx.overview["devices"][0]["last_sync"] = "2026-03-07T11:59:00Z"
+                with self.assertRaises(AnalyticsError):
+                    self.apply(ctx, "heart_rate_dip", day=DIP_DAY)
+                self.assert_actions(ctx, "overview", "sleep")
+
+    def test_heart_rate_dip_rejects_invalid_hourly_metadata_before_next_read(self):
+        for change in (
+            {"date": DIP_DAY.isoformat()}, {"device": "other device"}, {"device_id": "other"},
+            {"last_sync": "2026-03-09T01:00:01Z"}, {"units": {"heart_rate": "bpm"}}, {"hours": {}},
+            {"hours": [{"hour": "6:00"}]}, {"hours": [{"hour": "24:00"}]},
+            {"hours": [{"hour": "06:00"}, {"hour": "06:00"}]},
+        ):
+            with self.subTest(change=change):
+                ctx = dip_conduit(device("sleep", "heart"))
+                ctx.responses["hourly"][DIP_PRIOR].update(change)
+                with self.assertRaises(AnalyticsError):
+                    self.apply(ctx, "heart_rate_dip", day=DIP_DAY)
+                self.assert_actions(ctx, "overview", "sleep", "hourly")
 
     def test_recovery_uses_explicit_device_and_one_daily_read_plus_sleep(self):
         ctx = Conduit(device("heart", "sleep"), device("heart", id="another-device"))

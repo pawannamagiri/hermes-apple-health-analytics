@@ -1,4 +1,4 @@
-# Methods and limitations · algorithm 0.9.0
+# Methods and limitations · algorithm 0.10.0
 
 These are descriptive estimates for adults. All weights, stability floors, fallback values, windows and coverage thresholds below are engineering decisions. The references support the choice of signals or describe their limitations. They do not validate this score scale. No diagnostic thresholds, population percentiles, medication guidance or training prescriptions are implied.
 
@@ -111,6 +111,19 @@ Use the next local wake date D+1. Calculate its `base_target` with the same rule
 An incomplete window leaves the adjustment and scenario total null. A total above the tool's supported 12-hour target range also leaves both null (`outside_target_range`). The range is a software constraint. Check the sync cutoff and quality flags because a recorded night can still be revised. To evaluate what was known before a particular night, request the preceding wake date. Later edits and the current profile goal can affect a retrospective calculation.
 
 The plugin makes no claim that the body needs exactly these additional hours. [Athlete sleep research](https://bjsm.bmj.com/content/55/7/356) identifies multiple factors affecting sleep. We found no validated conversion from the available daily exercise minutes or workout estimates to extra minutes of required sleep. Use `patterns` to study recorded activity and subsequent sleep separately.
+
+## Overnight heart rate dip
+
+Version 0.10.0 adds `heart_rate_dip` as a separate, descriptive estimate. [Bevel describes a comparison of sleeping and waking averages](https://help.bevel.health/en/articles/11258625). The same percentage reduction appears in [ambulatory monitoring research](https://jamanetwork.com/journals/jamainternalmedicine/fullarticle/486862). The following choices about recording windows and coverage are specific to this plugin.
+
+1. Use two consecutive local wake dates D−1 and D with one usable night each. Require offset-aware boundaries, positive elapsed time of at most 24 hours, sleep duration within the interval plus three minutes for rounding, and an end by the verified cutoff. Require positive sleep and at least 70% of the current interval recorded asleep to limit contamination by long gaps. Skip clock-change dates because a local hour can repeat or disappear.
+2. The waking window runs from the prior night's end to the current night's start, up to 24 hours. The night window runs from the current start to end. These are proxies. Daytime naps, awake periods in bed and interruptions can all affect the estimates.
+3. Count only local clock hours that fit entirely inside one window. For example, a night spanning 23:20 to 06:40 contributes six eligible hours, midnight to 06:00. Drop boundary hours, even when readings exist, to avoid mixing waking and sleeping data. Accept finite hourly averages above zero and at most 300 bpm. Give each observed hour equal weight. Do not interpolate gaps. Each mean needs at least 75% of its eligible hours and a minimum of eight observed waking hours or four observed night hours.
+4. With both means available, compute `value` = 100 × (1 − night mean / waking mean). Positive means lower overnight. Calculate from full precision before rounding to four decimal places. A null value with `insufficient_hourly_coverage` means at least one mean is unavailable. Check each window's `observed_hours` and `eligible_hours`.
+
+Mobile supplies timestamped hourly buckets in a single request, including a leading day for the first night's start. Conduit supplies local hour labels without their original UTC offsets. The calculation assumes the synced device zone applied on both dates. Travel can invalidate this assumption even if the sleep boundaries appear consistent. The tool withholds estimates on days with an offset change in the resolved zone.
+
+An observed hour can contain very few measurements. [Background sampling varies with activity](https://support.apple.com/en-us/120277), and the summaries lack reliable within-hour coverage. Giving hours equal weight limits the influence of densely sampled workouts across hours. Exercise can still raise the waking mean and inflate the dip. The calculation uses neither resting heart rate nor individual sleep stages. Confidence is limited even with full hourly coverage. No diagnostic bands or scoring weights apply.
 
 ## Recovery
 

@@ -8,7 +8,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from health_analytics import mobile
+from health_analytics import dip, mobile
 
 
 DEVICE = "synthetic-device"
@@ -398,6 +398,123 @@ class MobileTests(unittest.TestCase):
         self.assertTrue(after_midnight["range"]["partial"])
         self.assertEqual(after_midnight["range"]["as_of"], pending["range"]["as_of"])
 
+    def test_heart_rate_dip_resumes_one_hourly_query_at_the_verified_cutoff(self):
+        cutoff = NOW.replace(minute=20)
+        zone = mobile.ZoneInfo("Asia/Kolkata")
+        nights = [
+            {"start": "2026-03-07T22:00:00+05:30", "end": "2026-03-08T06:00:00+05:30", "asleep_hours": 7},
+            {"start": "2026-03-08T22:00:00+05:30", "end": "2026-03-09T06:00:00+05:30", "asleep_hours": 7},
+        ]
+        waking = datetime.fromisoformat(nights[0]["end"])
+        hour = timedelta(hours=1)
+        buckets = [
+            {"start": (waking + index * hour).isoformat(), "end": (waking + (index + 1) * hour).isoformat()}
+            for index in range(24)
+        ]
+        partial = {"start": "2026-03-09T21:00:00+05:30", "end": "2026-03-09T21:50:00+05:30"}
+        payload = {
+            "interval": "hour",
+            "sleep": {"nights": nights},
+            "metrics": {"heart_rate": {"unit": "count/min", "series": [None] + [75] * 15 + [60] * 8 + [99]}},
+            "buckets": [*buckets, partial],
+        }
+        ctx = Connector(device(["sleep", "heart_rate", "steps"]), device(["sleep"], "sleep-only"))
+        ctx.status = "running"
+
+        def complete(receipt):
+            receipt["created_at"] = cutoff.timestamp()
+            receipt["result"].update(data=payload, observed_at=cutoff.isoformat())
+
+        ctx.change_receipt = complete
+        args = {"kind": "heart_rate_dip", "timezone": zone.key}
+        with patch.object(dip, "heart_rate_dip", wraps=dip.heart_rate_dip) as calculate:
+            pending = self.run_tool(ctx, cutoff, **args)
+            self.assertEqual((pending["status"], pending["request_id"]), ("pending", REQUEST_ID))
+            self.assertEqual(pending["date"], "2026-03-09")
+            self.assertEqual(pending["range"]["start_date"], "2026-03-08")
+            calculate.assert_not_called()
+            self.assertEqual(ctx.saved_query, {
+                "start": "2026-03-07T00:00:00+05:30", "end": "2026-03-09T21:50:00+05:30",
+                "metrics": ["sleep", "heart_rate"], "interval": "hour",
+            })
+
+            ctx.status = "succeeded"
+            resumed = self.run_tool(ctx, cutoff + timedelta(minutes=10), request_id=REQUEST_ID, **args)
+
+        self.assertEqual(resumed["status"], "ok", resumed)
+        data = resumed["data"]
+        self.assertEqual(data["value"], 20)
+        self.assertEqual(data["waking"], {"eligible_hours": 16, "observed_hours": 15, "minimum_hours": 8, "mean_bpm": 75})
+        self.assertEqual(data["night"], {"eligible_hours": 8, "observed_hours": 8, "minimum_hours": 4, "mean_bpm": 60})
+        self.assertEqual(resumed["range"]["as_of"], pending["range"]["as_of"])
+        self.assertNotIn(REQUEST_ID, json.dumps(resumed))
+        self.assertNotIn(nights[0]["start"], json.dumps(resumed))
+        self.assertEqual([name for name, _ in ctx.calls], [
+            "mobile_devices", "mobile_health_summary", "mobile_devices", "mobile_request_result",
+        ])
+        calculate.assert_called_once()
+        hourly = calculate.call_args.args[1]
+        self.assertEqual(len(hourly), 24)
+        self.assertNotIn(datetime(2026, 3, 9, 15, 30, tzinfo=UTC), hourly)
+
+    def test_heart_rate_dip_requires_both_grants_on_one_device(self):
+        for devices, options, missing in (
+            ((device(["sleep"]),), {}, ["heart_rate"]),
+            ((device(["heart_rate"]),), {}, ["sleep"]),
+            ((device(["sleep"]), device(["sleep", "heart_rate"], "other")), {"device_id": DEVICE}, ["heart_rate"]),
+            ((device(["sleep"]), device(["heart_rate"], "other")), {}, ["sleep", "heart_rate"]),
+            ((device(["sleep", "heart_rate"], grants=["health.write"]),), {}, ["sleep", "heart_rate"]),
+        ):
+            with self.subTest(devices=devices, options=options):
+                ctx = Connector(*devices)
+                result = self.run_tool(ctx, kind="heart_rate_dip", timezone="UTC", **options)
+                self.assertEqual((result["status"], result["code"]), ("unavailable", "no_health_access"))
+                self.assertEqual(result["missing_categories"], missing)
+                self.assertEqual(ctx.calls, [("mobile_devices", {})])
+
+    def test_heart_rate_dip_rejects_invalid_receipts_and_revoked_grants(self):
+        cases = (
+            (lambda receipt: receipt["arguments"].update(interval="day"), "error", "request_mismatch"),
+            (lambda receipt: receipt["result"].update(data={"interval": "day"}), "error", "request_mismatch"),
+            (lambda receipt: receipt["result"].update(data={}), "error", "request_mismatch"),
+            (lambda receipt: receipt["result"]["data"].update(interval="hour", time_zone="private-error"),
+             "unavailable", "invalid_time_zone"),
+            (lambda receipt: receipt["result"]["data"].update(interval="hour", time_zone=None),
+             "unavailable", "invalid_time_zone"),
+            (lambda receipt: receipt["result"]["data"].update(interval="hour", time_zone="Etc/UTC"),
+             "unavailable", "time_zone_mismatch"),
+            (lambda receipt: receipt["current_access"]["devices"][0]["scope"].update(health_metrics=["sleep"]),
+             "unavailable", "access_changed"),
+        )
+        for change, status, code in cases:
+            with self.subTest(change=change, code=code):
+                ctx = Connector(device(["sleep", "heart_rate"]))
+                ctx.change_receipt = change
+                with patch.object(mobile, "_mobile_heart_rate_dip") as calculate:
+                    result = self.run_tool(ctx, kind="heart_rate_dip", timezone="UTC")
+                self.assertEqual((result["status"], result["code"]), (status, code))
+                self.assertIsNone(result["data"])
+                calculate.assert_not_called()
+
+    def test_heart_rate_dip_rejects_invalid_hourly_buckets(self):
+        start, cutoff = NOW.replace(hour=14), NOW.replace(minute=20)
+        full = {"start": "2026-03-09T15:00:00Z", "end": "2026-03-09T16:00:00Z"}
+        partial = {"start": full["end"], "end": cutoff.isoformat()}
+        cases = (
+            ([full], []),
+            ([full, full], [70, 70]),
+            ([partial, full], [70, 70]),
+            ([{**full, "start": "2026-03-09T15:00:00"}], [70]),
+            ([{**full, "start": "2026-03-09T13:00:00Z", "end": "2026-03-09T14:00:00Z"}], [70]),
+            ([{**full, "start": "2026-03-09T15:10:00Z", "end": "2026-03-09T16:10:00Z"}], [70]),
+            ([{**partial, "end": "2026-03-09T16:10:00Z"}], [70]),
+            ([{**partial, "end": "2026-03-09T16:21:00Z"}], [70]),
+        )
+        for buckets, series in cases:
+            with self.subTest(buckets=buckets, series=series):
+                with self.assertRaisesRegex(mobile.AnalyticsError, "^invalid_response$"):
+                    mobile._hourly_heart_rates(buckets, series, start, cutoff, UTC)
+
     def test_refuses_inconsistent_receipts_before_processing_payload(self):
         changes = {
             "id": lambda receipt: receipt.update(id="b4602b485b014413a6e2abdca74d20e8"),
@@ -563,7 +680,7 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.9.0")
+        self.assertEqual(opted_in["algorithm_version"], "0.10.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])

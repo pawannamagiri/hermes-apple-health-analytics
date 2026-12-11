@@ -49,6 +49,7 @@ Conduit requires a main conversation with a session ID. The plugin refuses deleg
 | Kind | Read categories | Result |
 |---|---|---|
 | `sleep` | Sleep | Sleep score, target, continuity, deep and REM comparisons, timing consistency, seven-night shortfall and net debt, and a next-night scenario |
+| `heart_rate_dip` | Sleep and heart rate | Estimated overnight percentage change, waking and overnight means, and hourly coverage |
 | `recovery` | Resting heart rate, HRV, sleep | Relative autonomic score, signal weights, baselines, differences and sleep context |
 | `strain` | Exercise minutes, active energy. A request using `max_hr_bpm` or `use_profile_peak: true` also reads workouts and resting heart rate | Personal activity-volume rank, optional cardiovascular load by workout and a 7 vs 21 day comparison |
 | `workouts` | Workouts | Sessions starting that day, duration, mean/peak HR and effort × minutes when available |
@@ -111,6 +112,16 @@ Ask “How consistent is my sleep schedule?” or “How much later than usual d
 
 [Timing comparisons](docs/METHODS.md#sleep-timing) leave sleep and recovery scores unchanged.
 
+### Check overnight heart rate dip
+
+Ask “How much did my heart rate drop overnight?” Use `{"kind":"heart_rate_dip"}` with an optional local wake date. This separate request requires both sleep and heart rate sharing. Regular `sleep` requests still read sleep alone.
+
+The plugin compares the recorded night with the waking period between the previous night's end and this night's start. An average of 80 bpm while awake and 60 bpm overnight gives a 25% dip. A negative dip means the overnight average was higher. Check `waking` and `night` for observed and eligible hours. A missing estimate stays null.
+
+The [calculation](docs/METHODS.md#overnight-heart-rate-dip) uses only whole clock hours inside each window. It needs two consecutive nights with usable boundaries, at least eight waking hours and four overnight hours with measurements, and at least 75% of the eligible hours in each window. Activity can raise the waking average. The dip has no effect on sleep or recovery scores.
+
+If `sleep_windows_unavailable` appears, check that both nights have start and end times and that the latest sync covers the requested wake time. The plugin skips dates with a UTC offset change (`clock_change`). Conduit's hourly summaries lack original offsets, so comparisons during travel across time zones can be unreliable.
+
 ### Check sleep debt
 
 Ask “How much sleep did I miss against my goal this week?” Use `{"kind":"sleep"}` for the seven wake dates ending today. For a historical calculation, set `date` to the **last wake date to include**.
@@ -155,7 +166,7 @@ Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart
 
 ## Read the contract
 
-Schema version 1 and algorithm version 0.9.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 0.10.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
 
 - `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
 - `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.
@@ -166,7 +177,9 @@ Schema version 1 and algorithm version 0.9.0 identify the output contract and ca
 
 Sleep scoring uses 28 prior dates with a saved or explicit base goal and up to 35 with automatic estimation. In recovery, Conduit requests only the preceding 28 dates plus the selected date for heart metrics. Mobile uses one shared date range for every granted metric in a request, including an extra boundary day for sleep. The recovery baseline always uses 28 prior dates.
 
-The default source calls only `mobile_devices`, `mobile_health_summary` and `mobile_request_result` through Hermes. It intersects categories with current grants and checks returned access again. The optional source calls only `conduit_health` for its permission and freshness overview and relevant daily, sleep or workout summaries. It rechecks the overview before returning results. That overview includes metadata about other shared categories, which the plugin discards.
+The default source calls only `mobile_devices`, `mobile_health_summary` and `mobile_request_result` through Hermes. It intersects categories with current grants and checks returned access again. The optional source calls only `conduit_health` for its permission and freshness overview and relevant daily, hourly, sleep or workout summaries. It rechecks the overview before returning results. That overview includes metadata about other shared categories, which the plugin discards.
+
+Only `heart_rate_dip` requests hourly heart rate. Mobile requests up to three calendar days to include the start of the previous night. Conduit requests two nights and hourly summaries for their two wake dates. No individual heart rate samples are requested. Only aggregate comparisons and coverage leave the calculation.
 
 Conduit retains synced data under its own sharing controls. The adapter rejects reported cross-profile reads. Conduit currently indicates another profile's ownership in a text note, and its individual read responses lack a stable profile identifier. **For strict isolation, turn off Conduit's “Share with this host's other profiles” setting** and use the profile directly paired for Health.
 

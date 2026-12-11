@@ -9,8 +9,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "0.9.0"
+ALGORITHM_VERSION = "0.10.0"
 DAY = timedelta(days=1)
+HOUR = timedelta(hours=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
 OBSERVATION_CLOCK_SKEW = timedelta(minutes=5)
 TREND_METRICS = (
@@ -20,6 +21,7 @@ TREND_METRICS = (
 KIND_METRICS = {
     "sleep": ("sleep",),
     "recovery": ("sleep", "heart_rate_variability", "resting_heart_rate"),
+    "heart_rate_dip": ("sleep", "heart_rate"),
     "strain": ("exercise_minutes", "active_energy"),
     "workouts": ("workouts",),
     "trend": (),
@@ -39,6 +41,8 @@ TOOL_SCHEMA = {
     "name": "health_analytics",
     "description": (
         "Summarize shared health data from this profile's configured source using Apple Health assumptions. "
+        "Use heart_rate_dip for the estimated percentage drop in heart rate overnight relative to the preceding waking period. "
+        "It requires shared sleep and heart rate. "
         "For a pending Mobile result, retry with its request_id "
         "and the same resolved date, timezone and options. "
         "If the result reports time_zone_mismatch, start a new request with the phone's time zone."
@@ -261,7 +265,7 @@ def _result_end(receipt, request_id, profile, device_id, query, wanted, day_star
     reported = receipt.get("arguments")
     if (
         not isinstance(reported, dict) or reported.keys() != query.keys()
-        or reported["metrics"] != query["metrics"] or reported["interval"] != "day"
+        or reported["metrics"] != query["metrics"] or reported["interval"] != query["interval"]
         or _instant(reported["start"]) != _instant(query["start"])
     ):
         raise AnalyticsError("request_mismatch")
@@ -281,14 +285,14 @@ def _result_end(receipt, request_id, profile, device_id, query, wanted, day_star
     return end, result_id
 
 
-def _result_payload(receipt, start, end, received_at, zone):
+def _result_payload(receipt, start, end, received_at, zone, interval):
     result = receipt.get("result")
     if receipt.get("status") != "succeeded" or not isinstance(result, dict) or result.get("status") != "succeeded":
         raise AnalyticsError("invalid_response")
     payload = result.get("data")
     if not isinstance(payload, dict):
         raise AnalyticsError("invalid_response")
-    if payload.get("interval", "day") != "day":
+    if payload.get("interval", "day") != interval:
         raise AnalyticsError("request_mismatch")
     for field, expected in (("start", start), ("end", end)):
         if field in payload:
@@ -339,6 +343,8 @@ def _lookback(args, metrics):
         return args.get("days", 28) - 1
     if kind == "workouts":
         return 0
+    if kind == "heart_rate_dip":
+        return 1
 
     from .scores import DEBT_NIGHTS, PRIOR_DAYS
 
@@ -349,6 +355,54 @@ def _lookback(args, metrics):
         # Estimating the base goal for D-7 needs the preceding 28 nights.
         return DEBT_NIGHTS + PRIOR_DAYS
     return PRIOR_DAYS
+
+
+def _hourly_heart_rates(buckets, series, start, cutoff, zone):
+    if not isinstance(buckets, list) or not isinstance(series, list) or len(buckets) != len(series):
+        raise AnalyticsError("invalid_response")
+
+    intervals, hourly = [], {}
+    for index, (bucket, value) in enumerate(zip(buckets, series)):
+        if not isinstance(bucket, dict):
+            raise AnalyticsError("invalid_response")
+        lower, upper = _instant(bucket.get("start")), _instant(bucket.get("end"))
+        if lower is None or upper is None or not start <= lower < upper <= cutoff:
+            raise AnalyticsError("invalid_response")
+        local_lower = lower.astimezone(zone)
+        if local_lower.minute or local_lower.second or local_lower.microsecond:
+            raise AnalyticsError("invalid_response")
+
+        intervals.append((lower, upper))
+        duration = upper - lower
+        if index == len(buckets) - 1 and upper == cutoff and duration < HOUR:
+            continue
+        local_upper = upper.astimezone(zone)
+        if duration != HOUR or local_upper.minute or local_upper.second or local_upper.microsecond:
+            raise AnalyticsError("invalid_response")
+        hourly[lower] = value
+
+    intervals.sort()
+    if any(lower < previous_end for (_, previous_end), (lower, _) in zip(intervals, intervals[1:])):
+        raise AnalyticsError("invalid_response")
+    return hourly
+
+
+def _mobile_heart_rate_dip(payload, start, day, zone, cutoff):
+    from .dip import heart_rate_dip, windows
+
+    metrics = payload.get("metrics")
+    heart_rate = metrics.get("heart_rate") if isinstance(metrics, dict) else None
+    if not isinstance(heart_rate, dict) or heart_rate.get("unit") not in ("bpm", "count/min"):
+        raise AnalyticsError("invalid_response")
+    sleep = metrics.get("sleep", payload.get("sleep"))
+    if sleep is not None and not isinstance(sleep, dict):
+        raise AnalyticsError("invalid_response")
+    nights = sleep.get("nights", []) if isinstance(sleep, dict) else []
+    if not isinstance(nights, list) or not all(isinstance(night, dict) for night in nights):
+        raise AnalyticsError("invalid_response")
+    hourly = _hourly_heart_rates(payload.get("buckets"), heart_rate.get("series"), start, cutoff, zone)
+    bounds = windows(nights, day, zone, cutoff)
+    return heart_rate_dip(bounds, hourly, zone)
 
 
 def _daily_analytics(args, rows, day, *, sessions=None, complete=False):
@@ -431,6 +485,7 @@ def _apply(ctx, args, envelope, source, session_id):
 
     today = now.astimezone(zone).date()
     kind = args["kind"]
+    interval = "hour" if kind == "heart_rate_dip" else "day"
     day = day or (today - DAY if kind in HISTORY_KINDS else today)
     if day > today:
         raise AnalyticsError("future_date")
@@ -471,8 +526,13 @@ def _apply(ctx, args, envelope, source, session_id):
         raise AnalyticsError("connector_error", "unavailable")
     profile, scopes = _access(devices)
     selected = args.get("device_id")
-    choices = [key for key, scope in scopes.items() if (selected is None or key == selected) and scope.intersection(wanted)]
+    candidates = {key: scope for key, scope in scopes.items() if selected is None or key == selected}
+    minimum_metrics = len(wanted) if kind == "heart_rate_dip" else 1
+    choices = [key for key, scope in candidates.items() if len(scope.intersection(wanted)) >= minimum_metrics]
     if not choices:
+        if kind == "heart_rate_dip" and len(candidates) == 1:
+            scope = next(iter(candidates.values()))
+            envelope["missing_categories"] = [metric for metric in wanted if metric not in scope]
         raise AnalyticsError("no_health_access", "unavailable")
     if len(choices) > 1:
         raise AnalyticsError("ambiguous_device", "unavailable")
@@ -495,7 +555,7 @@ def _apply(ctx, args, envelope, source, session_id):
         "start": start.astimezone(zone).isoformat(),
         "end": date_range["end"],
         "metrics": metrics,
-        "interval": "day",
+        "interval": interval,
     }
     if request_id is not None:
         receipt = _dispatch(ctx, "mobile_request_result", {"request_id": request_id, "wait_seconds": 15})
@@ -516,10 +576,23 @@ def _apply(ctx, args, envelope, source, session_id):
         return
     if isinstance(status, str) and status in TERMINAL_CODES:
         raise AnalyticsError(TERMINAL_CODES[status], "unavailable")
-    payload, observed = _result_payload(receipt, start, end, received_at, zone)
+    payload, observed = _result_payload(receipt, start, end, received_at, zone, interval)
     if observed is not None:
         envelope["provenance"]["observed_at"] = observed.isoformat()
-    data, flags = _analytics(args, payload, metrics, first, day, zone, end)
+    if kind == "heart_rate_dip":
+        from .normalize import _summary_zone
+
+        summary_zone = zone
+        if "time_zone" in payload:
+            if payload["time_zone"] is None:
+                raise AnalyticsError("invalid_time_zone", "unavailable")
+            zone_flags = set()
+            summary_zone = _summary_zone(payload["time_zone"], zone, first, day, zone_flags)
+            if zone_flags:
+                raise AnalyticsError(next(iter(zone_flags)), "unavailable")
+        data, flags = _mobile_heart_rate_dip(payload, start, day, summary_zone, end), []
+    else:
+        data, flags = _analytics(args, payload, metrics, first, day, zone, end)
     if observed is None:
         flags = [*flags, "observation_time_unknown"]
     envelope.update(status="ok", data=data, quality_flags=flags)
