@@ -152,21 +152,22 @@ def _sleep_rows(response, query, rows, flags):
     if response.get("unit") != "min":
         flags.add("invalid_sleep_unit")
         return
+    stages = ("core", "deep", "rem", "unspecified")
     for day, entry in nights:
         hours = {}
-        for field in ("asleep", "in_bed", "awake", "core", "deep", "rem", "unspecified"):
+        for field in ("asleep", "in_bed", "awake", *stages):
             minutes = _number(entry.get(field), flags, "invalid_sleep_value", maximum=1440)
             hours[field] = minutes / 60 if minutes is not None else None
         values = {"sleep": hours["asleep"], "in_bed": hours["in_bed"], "awake": hours["awake"]}
-        stages = ("core", "deep", "rem", "unspecified")
         if any(entry.get(stage) is not None and hours[stage] is None for stage in stages):
             flags.add("sleep_stages_inconsistent")
         else:
             values.update(_sleep_stages(
                 {f"{stage}_hours": hours[stage] for stage in stages}, hours["asleep"], None, flags,
             ))
-        if any(value is not None for value in values.values()):
-            rows.setdefault(day, {}).update(values)
+        measured = {key: value for key, value in values.items() if value is not None}
+        if measured:
+            rows.setdefault(day, {}).update(measured)
 
 
 def _workouts(response, day, zone, cutoff, observed):
@@ -226,14 +227,15 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     lookback = args.get("days", 28) - 1 if kind in HISTORY_KINDS else LOOKBACK[kind]
     try:
         first = day - timedelta(days=lookback)
-        start, next_midnight = _midnight(first, device_zone), _midnight(day + DAY, device_zone)
+        start = _midnight(first, device_zone)
+        day_start, next_midnight = _midnight(day, device_zone), _midnight(day + DAY, device_zone)
     except (ValueError, OverflowError, OSError):
         raise AnalyticsError("invalid_date") from None
+    if day_start >= next_midnight:
+        raise AnalyticsError("invalid_date")
     observed = min(now, synced)
     sync_day = observed.astimezone(device_zone).date()
     cutoff = min(observed, next_midnight)
-    if start >= next_midnight:
-        raise AnalyticsError("invalid_date")
     as_of = cutoff.astimezone(device_zone).isoformat()
     flags = set()
     if now - synced > DAY:
@@ -247,24 +249,23 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     })
     envelope["provenance"]["observed_at"] = synced.isoformat()
     envelope["missing_categories"] = [metric for metric in wanted if metric not in metrics]
-    if cutoff <= start or (day > sync_day and kind not in HISTORY_KINDS):
+    if cutoff <= (start if kind in HISTORY_KINDS else day_start):
         raise AnalyticsError("date_not_synced", "unavailable")
 
     rows, data = {}, None
+    dates = {"from": first.isoformat(), "to": min(day, sync_day).isoformat()}
     for action in ("daily", "sleep", "workouts"):
         requested = [metric for metric in metrics if _METRICS[metric][1] == action]
         if not requested:
             continue
-        query = {
-            "action": action, "device": device["id"], "from": first.isoformat(), "to": min(day, sync_day).isoformat(),
-        }
+        query = {"action": action, "device": device["id"], **dates}
         if action == "daily":
             query["metrics"] = [_METRICS[metric][2] for metric in requested]
         response = _dispatch(ctx, session_id, query)
         if (
             response.get("device") != name or response.get("device_id", device["id"]) != device["id"]
             or _sync(response.get("last_sync")) != synced
-            or any(response.get(key) != query[key] for key in ("from", "to"))
+            or any(response.get(key) != value for key, value in dates.items())
         ):
             raise AnalyticsError("request_mismatch", "unavailable")
         if action == "daily":
