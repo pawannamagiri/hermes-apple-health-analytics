@@ -195,6 +195,51 @@ class MobileTests(unittest.TestCase):
         })
         self.assertEqual(result["data"], {"score": 73})
 
+    def test_sleep_goal_precedence_and_queries_across_profiles(self):
+        first, second = (Connector(device(["sleep"])) for _ in range(2))
+        first.settings["sleep_goal_hours"] = 7.5
+        second.access["profile"] = "another-private-profile"
+        payload = {"sleep": {"nights": [{"end": "2026-03-09T07:00:00Z", "asleep_hours": 6}]}}
+        for ctx in (first, second):
+            ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
+
+        cases = (
+            (first, {}, 7.5, "profile", 80, 1.5),
+            (second, {}, 8, "adult_default", 75, 2),
+            (first, {"target_hours": 10}, 10, "explicit", 60, 4),
+        )
+        for ctx, options, target, source, score, shortfall in cases:
+            with self.subTest(source=source):
+                result = self.run_tool(ctx, kind="sleep", timezone="UTC", **options)
+                self.assertEqual(result["status"], "ok", result)
+                data = result["data"]
+                self.assertEqual(data["target"], {
+                    "value": target, "source": source, "unit": "h", "estimated": source == "adult_default",
+                })
+                self.assertEqual(data["score"], score)
+                self.assertEqual(data["shortfall_7d"]["value"], shortfall)
+
+        self.assertEqual(first.calls[:2], second.calls)
+        self.assertEqual(first.calls[2:], second.calls)
+        self.assertEqual(set(first.calls[1][1]), {
+            "start", "end", "metrics", "interval", "device_id", "wait_seconds", "notify_when_ready",
+        })
+
+    def test_invalid_sleep_goal_is_scoped_and_validated_before_dispatch(self):
+        ctx = Connector(device(["sleep", "workouts"]))
+        for goal in (True, "8", None, 3.99, 12.01, float("nan"), float("inf"), -float("inf")):
+            with self.subTest(goal=goal):
+                ctx.settings["sleep_goal_hours"] = goal
+                result = self.run_tool(ctx, kind="sleep", timezone="UTC")
+                self.assertEqual((result["status"], result["code"], result["data"]), ("error", "invalid_sleep_goal", None))
+        self.assertEqual(ctx.calls, [])
+
+        with patch.object(ctx, "get_config", wraps=ctx.get_config) as config:
+            result = self.run_tool(ctx, kind="workouts", timezone="UTC")
+            config.assert_called_once_with("source", "mobile")
+        self.assertEqual(result["status"], "ok", result)
+        self.assertNotIn("target", result["data"])
+
     def test_pending_resume_uses_earlier_today_cutoff(self):
         ctx = Connector(device(["workouts"]))
         ctx.status = "running"
@@ -394,7 +439,7 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.3.0")
+        self.assertEqual(opted_in["algorithm_version"], "0.4.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])

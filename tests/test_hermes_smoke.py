@@ -151,7 +151,7 @@ class HermesSmokeTest(unittest.TestCase):
 
         plugins, raw, raw_strain = json.loads(child.stdout)
         discovered = {plugin["name"]: plugin for plugin in plugins}
-        for name, version in ((PLUGIN, "0.3.0"), (CONNECTOR, "2.0.3")):
+        for name, version in ((PLUGIN, "0.4.0"), (CONNECTOR, "2.0.3")):
             self.assertIn(name, discovered)
             self.assertEqual(discovered[name]["version"], version)
             self.assertEqual(discovered[name]["source"], "user")

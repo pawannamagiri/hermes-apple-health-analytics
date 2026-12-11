@@ -7,8 +7,9 @@ Use this skill only for a user's own requested health analysis in a private cont
 
 Call `health_analytics` directly. Choose one `kind` and the minimum scope.
 
-- `sleep` returns sleep ending on `date`, its score, timing consistency, target and seven-night gross shortfall. For last night use the local wake date. Set `target_hours` (4–12) only for a user-specified target.
-- `recovery` compares daily HRV and resting heart rate with prior readings. Sleep is context. An optional `target_hours` affects that context only.
+- `sleep` returns sleep ending on `date`, its score, timing consistency, target and seven-night gross shortfall. For last night use the local wake date.
+- `recovery` compares daily HRV and resting heart rate with prior readings. The sleep target affects only the sleep context.
+- For `sleep` and `recovery`, omit `target_hours` unless the user explicitly overrides the sleep target for that request (4–12 hours). The tool uses the profile's saved goal when available and estimates a target otherwise.
 - `strain` compares measured exercise minutes or active energy with prior days. Check which metric was selected. A day in progress is incomplete.
 - For cardiovascular load, use `strain` with the user's explicitly supplied personal `max_hr_bpm` (integer 60–250). If the user asks to use their saved workout peak instead, send `use_profile_peak: true` alone as the reference. Both paths add workout and resting heart rate reads. Treat `observed_peak_proxy` as provisional. Never infer a maximum from age, session peaks or examples. If the reference is missing, ask the user or offer the volume comparison. Keep ordinary strain calls free of these options.
 - Only include `trimp_curve` when the user selects `banister_male` or `banister_female`. Without a curve, report reserve-weighted minutes. With a curve, report Banister TRIMP in arbitrary units.

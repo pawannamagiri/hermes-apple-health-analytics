@@ -71,9 +71,15 @@ Each of these examples is a separate tool request.
 {"kind":"patterns","days":28}
 ```
 
-- `target_hours` is optional for sleep and recovery (4–12). It sets the comparison target. It has zero weight in the recovery score.
+- `target_hours` overrides the sleep target for one sleep or recovery request (4–12 hours). It has zero weight in the recovery score.
 - `days` is for trend and patterns (7–90, default 28). Trend requires one `metric` from `sleep`, `exercise_minutes`, `active_energy`, `steps`, `heart_rate_variability`, `resting_heart_rate`, `respiratory_rate`, `vo2_max` or `wrist_temperature`. Only trend accepts `series: true`.
 - With multiple eligible devices, supply the intended `device_id` from `mobile_devices` or the configured Conduit overview. Results are never mixed across phones. Select an Apple Health device. Hermes Mobile also serves Android and does not certify the underlying measurement method.
+
+### Save a sleep goal
+
+To use the same goal across sessions, set `sleep_goal_hours` under `plugins.entries.hermes-health-analytics.settings` in the private profile's `config.yaml`. Use a number from 4 to 12 in decimal hours. For example, `sleep_goal_hours: 8.25` means 8 hours 15 minutes. Hermes stores the setting in plain text and includes the goal in sleep and recovery results. The plugin does not send it to either connector or sync it with another app.
+
+Omit `target_hours` to use the saved goal. It applies to the sleep score, all seven nights of gross shortfall and the sleep context in recovery. The returned target identifies its source as `profile`. To restore automatic estimation, remove `sleep_goal_hours`. Historical requests and resumed Mobile requests use the current goal. To repeat a calculation after changing your goal, pass the original fixed target as `target_hours` with the same observations.
 
 ### Estimate cardiovascular training load
 
@@ -109,7 +115,7 @@ Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart
 
 ## Read the contract
 
-Schema version 1 and algorithm version 0.3.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 0.4.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
 
 - `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
 - `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.

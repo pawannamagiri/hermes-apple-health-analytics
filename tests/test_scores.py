@@ -104,6 +104,22 @@ class DailyScoresTests(unittest.TestCase):
         self.assertEqual(result["components"]["sleep"]["weight"], 0)
         self.assertEqual(result["quality"]["eligible_signals"], 2)
 
+    def test_explicit_sleep_target_keeps_supplied_precision(self):
+        target_hours = 8.123456
+        rows = {ago(offset): {"sleep": target_hours} for offset in range(1, 15)}
+        rows[DAY] = {"sleep": 6.0}
+
+        sleep = daily("sleep", rows, DAY, target_hours=target_hours)
+        recovery = daily("recovery", rows, DAY, target_hours=target_hours)
+        sleep_context = recovery["components"]["sleep"]
+        for kind, result in (("sleep", sleep), ("recovery", sleep_context)):
+            with self.subTest(kind=kind):
+                self.assertEqual(result["target"]["value"], target_hours)
+                self.assertEqual(result["score"], 73.8602)
+
+        self.assertEqual(sleep["shortfall_7d"]["value"], 2.1235)
+        self.assertEqual(daily("sleep", rows, DAY)["target"]["value"], 8.1235)
+
     def test_recovery_requires_history_per_signal_and_never_uses_sleep_alone(self):
         rows = {
             ago(offset): {"heart_rate_variability": 40.0, "resting_heart_rate": 60.0}

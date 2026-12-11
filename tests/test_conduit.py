@@ -137,6 +137,37 @@ class ConduitTests(unittest.TestCase):
         self.assertEqual(result["data"]["components"]["sleep"]["value"], 7)
         self.assertGreater(result["data"]["score"], 50)
 
+        automatic = result["data"]
+        expected_calls = ctx.calls[:]
+        for goal, options, target, source in (
+            (10, {}, 10, "profile"),
+            ("invalid", {"target_hours": 7.5}, 7.5, "explicit"),
+        ):
+            with self.subTest(source=source), patch("health_analytics.mobile._now", return_value=NOW):
+                ctx.calls.clear()
+                ctx.settings["sleep_goal_hours"] = goal
+                args = {"kind": "recovery", "device_id": DEVICE_ID, **options}
+                result = json.loads(health_analytics(ctx, args, session_id=SESSION))
+                self.assertEqual(ctx.calls, expected_calls)
+                self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(result["data"]["score"], automatic["score"])
+                sleep = result["data"]["components"]["sleep"]
+                self.assertEqual(sleep["target"], {"value": target, "source": source, "unit": "h", "estimated": False})
+                self.assertEqual(sleep["score"], round(100 * 7 / target, 4))
+                self.assertEqual(sleep["weight"], 0)
+
+    def test_sleep_goal_requires_conduit_authorization_before_validation(self):
+        ctx = Conduit(device("sleep"))
+        ctx.settings["sleep_goal_hours"] = True
+        args = {"kind": "sleep"}
+        with patch.object(ctx, "get_config", wraps=ctx.get_config) as config:
+            result = json.loads(health_analytics(ctx, args))
+            self.assertEqual(result["code"], "conduit_session_required")
+            config.assert_called_once_with("source", "mobile")
+        result = json.loads(health_analytics(ctx, args, session_id=SESSION))
+        self.assertEqual((result["status"], result["code"], result["data"]), ("error", "invalid_sleep_goal", None))
+        self.assert_actions(ctx)
+
     def test_strain_validates_wire_units_and_preserves_measured_zero(self):
         ctx = Conduit(device("activity", "heart", "workouts"))
         ctx.responses["daily"] = {

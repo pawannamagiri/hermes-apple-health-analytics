@@ -42,11 +42,12 @@ def daily(kind: str, rows: Rows, day: date, target_hours: float | None = None) -
     """Score the requested day with strictly earlier reference observations.
 
     An explicit sleep target must be finite and between 4 and 12 hours.
+    The returned target preserves its supplied precision.
     Descriptive baselines are prior medians, even when too sparse for scoring.
     Deltas and directions are measured minus baseline, in the original unit.
     Missing or invalid observations are omitted from reference statistics.
     Scores range from 0 to 100. Components report their scoring weights, and
-    floats are rounded to four decimal places when returned.
+    other floats are rounded to four decimal places when returned.
     """
     if not isinstance(kind, str) or kind not in HIGHER_MEANS:
         raise ValueError(f"Unknown daily analytics kind: {kind!r}")
@@ -61,7 +62,7 @@ def daily(kind: str, rows: Rows, day: date, target_hours: float | None = None) -
         result = _strain(rows, day)
 
     available = result["score"] is not None
-    return _round_output({
+    rounded = _round_output({
         "kind": kind,
         "day": day.isoformat(),
         "estimated": available,
@@ -70,6 +71,12 @@ def daily(kind: str, rows: Rows, day: date, target_hours: float | None = None) -
         "higher_means": HIGHER_MEANS[kind],
         **result,
     })
+    if target_hours is not None:
+        if kind == "sleep":
+            rounded["target"]["value"] = target_hours
+        elif kind == "recovery":
+            rounded["components"]["sleep"]["target"]["value"] = target_hours
+    return rounded
 
 
 def _round_output(value):

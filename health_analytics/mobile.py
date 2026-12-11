@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "0.3.0"
+ALGORITHM_VERSION = "0.4.0"
 DAY = timedelta(days=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
 OBSERVATION_CLOCK_SKEW = timedelta(minutes=5)
@@ -27,6 +27,7 @@ KIND_METRICS = {
 }
 LOOKBACK = {"sleep": 34, "recovery": 28, "strain": 28, "workouts": 0}
 HISTORY_KINDS = {"trend", "patterns"}
+SLEEP_TARGET_KINDS = {"sleep", "recovery"}
 TRIMP_CURVES = ("banister_male", "banister_female")
 TERMINAL_CODES = {
     "failed": "request_failed",
@@ -54,7 +55,10 @@ TOOL_SCHEMA = {
             "days": {"type": "integer", "minimum": 7, "maximum": 90, "description": "Trend and patterns only. Defaults to 28."},
             "metric": {"type": "string", "enum": list(TREND_METRICS), "description": "Required for trend."},
             "series": {"type": "boolean", "description": "Include daily points for trend."},
-            "target_hours": {"type": "number", "minimum": 4, "maximum": 12, "description": "Sleep or recovery only."},
+            "target_hours": {
+                "type": "number", "minimum": 4, "maximum": 12,
+                "description": "Sleep or recovery only. Omit unless the user explicitly overrides the sleep target for this request.",
+            },
             "max_hr_bpm": {
                 "type": "integer", "minimum": 60, "maximum": 250,
                 "description": "Strain only. Opt in to cardio load using the user's explicitly supplied personal maximum heart rate in bpm. Never guess.",
@@ -116,6 +120,10 @@ def _valid_max_hr(value):
     return type(value) is int and 60 <= value <= 250
 
 
+def _valid_sleep_target(value):
+    return type(value) in (int, float) and 4 <= value <= 12
+
+
 def _validate(args):
     properties = TOOL_SCHEMA["parameters"]["properties"]
     if not isinstance(args, dict) or args.keys() - properties.keys():
@@ -132,10 +140,8 @@ def _validate(args):
         days = args["days"]
         if kind not in HISTORY_KINDS or type(days) is not int or not 7 <= days <= 90:
             raise AnalyticsError("invalid_arguments")
-    if "target_hours" in args:
-        target = args["target_hours"]
-        if kind not in {"sleep", "recovery"} or type(target) not in (int, float) or not 4 <= target <= 12:
-            raise AnalyticsError("invalid_arguments")
+    if "target_hours" in args and (kind not in SLEEP_TARGET_KINDS or not _valid_sleep_target(args["target_hours"])):
+        raise AnalyticsError("invalid_arguments")
     use_profile_peak = args.get("use_profile_peak", False)
     if "use_profile_peak" in args and (kind != "strain" or type(use_profile_peak) is not bool):
         raise AnalyticsError("invalid_arguments")
@@ -170,6 +176,18 @@ def _validate(args):
     except (TypeError, ValueError, ZoneInfoNotFoundError):
         raise AnalyticsError("invalid_arguments") from None
     return zone, day, request_id
+
+
+def _with_sleep_goal(ctx, args):
+    if args["kind"] not in SLEEP_TARGET_KINDS or "target_hours" in args:
+        return args
+    missing = object()
+    goal = ctx.get_config("sleep_goal_hours", missing)
+    if goal is missing:
+        return args
+    if not _valid_sleep_target(goal):
+        raise AnalyticsError("invalid_sleep_goal")
+    return {**args, "sleep_goal_hours": float(goal)}
 
 
 def _with_profile_peak(ctx, args):
@@ -316,7 +334,12 @@ def _wanted_metrics(args):
 def _daily_analytics(args, rows, day, *, sessions=None, complete=False):
     from .scores import daily
 
-    data = daily(args["kind"], rows, day, target_hours=args.get("target_hours"))
+    kind = args["kind"]
+    goal = args.get("sleep_goal_hours")
+    data = daily(kind, rows, day, target_hours=args.get("target_hours", goal))
+    if goal is not None:
+        target = data["target"] if kind == "sleep" else data["components"]["sleep"]["target"]
+        target["source"] = "profile"
     if "max_hr_bpm" in args:
         from .load import cardio_load
 
@@ -402,6 +425,7 @@ def _apply(ctx, args, envelope, source, session_id):
     cutoff = min(now.replace(microsecond=0), next_midnight)
     if day_start >= next_midnight:
         raise AnalyticsError("invalid_date")
+    args = _with_sleep_goal(ctx, args)
     if args.get("use_profile_peak"):
         args = _with_profile_peak(ctx, args)
 

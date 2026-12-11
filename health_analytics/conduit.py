@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from .history import history
 from .mobile import (
     DAY, HISTORY_KINDS, LOOKBACK, OBSERVATION_CLOCK_SKEW, AnalyticsError,
-    _daily_analytics, _midnight, _wanted_metrics,
+    _daily_analytics, _midnight, _wanted_metrics, _with_sleep_goal,
 )
 from .normalize import (
     _SERIES, _activity_code, _normalize_sessions, _normalize_workouts, _number, _sleep_stages, _timestamp,
@@ -219,6 +219,7 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     if "request_id" in args:
         raise AnalyticsError("invalid_arguments")
     _authorize(ctx, session_id)
+    args = _with_sleep_goal(ctx, args)
     kind = args["kind"]
     wanted = _wanted_metrics(args)
     envelope["missing_categories"] = list(wanted)
