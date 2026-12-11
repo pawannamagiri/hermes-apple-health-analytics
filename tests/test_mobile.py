@@ -25,6 +25,29 @@ def device(metrics, device_id=DEVICE, grants=None):
     }
 
 
+def overnight_payload(cutoff):
+    start = datetime.fromisoformat("2026-03-08T22:00:00+05:30")
+    hour = timedelta(hours=1)
+    bounds = [start + index * hour for index in range(9)]
+    partial_start = datetime.fromisoformat("2026-03-09T07:00:00+05:30")
+    return {
+        "interval": "hour",
+        "time_zone": "Asia/Kolkata",
+        "buckets": [
+            *({"start": lower.isoformat(), "end": upper.isoformat()} for lower, upper in zip(bounds, bounds[1:])),
+            {"start": partial_start.isoformat(), "end": cutoff.isoformat()},
+        ],
+        "metrics": {
+            "sleep": {"nights": [
+                {"start": "2026-03-08T00:00:00+05:30", "end": "2026-03-08T06:00:00+05:30", "asleep_hours": 6},
+                {"start": start.isoformat(), "end": bounds[-1].isoformat(), "asleep_hours": 8},
+            ]},
+            "heart_rate": {"unit": "bpm", "series": [60] * 8 + [99]},
+            "heart_rate_variability": {"unit": "ms", "series": [45] * 8 + [99]},
+        },
+    }
+
+
 class Connector:
     def __init__(self, *devices, enabled=True):
         self.enabled = enabled
@@ -515,6 +538,96 @@ class MobileTests(unittest.TestCase):
                 with self.assertRaisesRegex(mobile.AnalyticsError, "^invalid_response$"):
                     mobile._hourly_heart_rates(buckets, series, start, cutoff, UTC)
 
+    def test_overnight_resumes_one_hourly_query_at_the_verified_cutoff(self):
+        from health_analytics import overnight
+
+        cutoff = NOW.replace(hour=2, minute=20)
+        metrics = ["sleep", "heart_rate", "heart_rate_variability"]
+        ctx = Connector(device(metrics))
+        ctx.status = "pending"
+
+        def complete(receipt):
+            receipt["created_at"] = cutoff.timestamp()
+            receipt["result"].update(data=overnight_payload(cutoff), observed_at=cutoff.isoformat())
+
+        ctx.change_receipt = complete
+        args = {"kind": "overnight", "date": "2026-03-09", "timezone": "Asia/Kolkata", "use_hrv_samples": False}
+        with patch.object(overnight, "overnight", wraps=overnight.overnight) as calculate:
+            pending = self.run_tool(ctx, cutoff, **args)
+            self.assertEqual((pending["status"], pending["request_id"]), ("pending", REQUEST_ID))
+            self.assertEqual(pending["range"]["start_date"], args["date"])
+            self.assertEqual(ctx.saved_query, {
+                "start": "2026-03-08T00:00:00+05:30", "end": "2026-03-09T07:50:00+05:30",
+                "metrics": metrics, "interval": "hour",
+            })
+            calculate.assert_not_called()
+
+            ctx.status = "succeeded"
+            result = self.run_tool(ctx, cutoff + timedelta(minutes=10), request_id=REQUEST_ID, **args)
+
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["range"]["as_of"], pending["range"]["as_of"])
+        self.assertIn("overnight_history_unavailable", result["quality_flags"])
+        self.assertEqual(result["data"]["heart_rate"]["value"], 60)
+        self.assertEqual(result["data"]["hrv_sdnn"]["value"], 45)
+        self.assertEqual([name for name, _ in ctx.calls], [
+            "mobile_devices", "mobile_health_summary", "mobile_devices", "mobile_request_result",
+        ])
+        calculate.assert_called_once()
+        windows, day, _, heart_rates, hrv_hourly = calculate.call_args.args
+        self.assertEqual(list(windows), [day])
+        first = datetime(2026, 3, 8, 16, 30, tzinfo=UTC)
+        hours = [first + timedelta(hours=index) for index in range(8)]
+        self.assertEqual(heart_rates, dict.fromkeys(hours, 60))
+        self.assertEqual(hrv_hourly, dict.fromkeys(hours, 45))
+
+    def test_overnight_ignores_optional_hrv_without_granted_ms_series(self):
+        cutoff = NOW.replace(hour=2, minute=20)
+        hrv = "heart_rate_variability"
+        for granted, unit in ((False, "ms"), (True, None), (True, "s")):
+            with self.subTest(granted=granted, unit=unit):
+                metrics = ["sleep", "heart_rate", hrv] if granted else ["sleep", "heart_rate"]
+                ctx = Connector(device(metrics), device([hrv], "hrv-only"))
+                payload = overnight_payload(cutoff)
+                if unit is None:
+                    del payload["metrics"][hrv]
+                else:
+                    payload["metrics"][hrv]["unit"] = unit
+                ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload, observed_at=cutoff.isoformat())
+
+                result = self.run_tool(ctx, cutoff, kind="overnight", timezone="Asia/Kolkata")
+
+                self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(ctx.saved_query["metrics"], metrics)
+                self.assertEqual(result["missing_categories"], [] if granted else [hrv])
+                self.assertEqual(result["data"]["heart_rate"]["value"], 60)
+                self.assertIsNone(result["data"]["hrv_sdnn"]["value"])
+
+    def test_overnight_requires_sleep_and_heart_rate_on_one_device(self):
+        ctx = Connector(device(["sleep", "heart_rate_variability"]), device(["heart_rate"], "heart-rate-only"))
+
+        result = self.run_tool(ctx, kind="overnight", timezone="UTC")
+
+        self.assertEqual((result["status"], result["code"]), ("unavailable", "no_health_access"))
+        self.assertEqual(ctx.calls, [("mobile_devices", {})])
+
+    def test_overnight_hrv_sample_opt_in_is_boolean_and_conduit_only(self):
+        ctx = Connector(device(["sleep", "heart_rate", "heart_rate_variability"]))
+        for kind, option in (("sleep", False), ("overnight", "true"), ("overnight", 1), ("overnight", True)):
+            with self.subTest(kind=kind, option=option):
+                result = self.run_tool(ctx, kind=kind, use_hrv_samples=option)
+                self.assertEqual(result["code"], "invalid_arguments")
+                self.assertEqual(ctx.calls, [])
+
+        ctx.settings["source"] = "conduit"
+        args = {"kind": "overnight", "use_hrv_samples": True}
+        with patch("health_analytics.conduit.apply_conduit") as apply:
+            result = self.run_tool(ctx, **args)
+        self.assertNotIn("code", result)
+        apply.assert_called_once()
+        self.assertEqual(apply.call_args.args[1], args)
+        self.assertEqual(mobile._lookback(args, ()), 28)
+
     def test_refuses_inconsistent_receipts_before_processing_payload(self):
         changes = {
             "id": lambda receipt: receipt.update(id="b4602b485b014413a6e2abdca74d20e8"),
@@ -680,7 +793,7 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.10.0")
+        self.assertEqual(opted_in["algorithm_version"], "0.11.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])

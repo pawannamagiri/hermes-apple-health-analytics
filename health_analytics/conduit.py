@@ -4,11 +4,12 @@ import json
 import re
 from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
+from math import isfinite
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .history import history
 from .mobile import (
-    DAY, HISTORY_KINDS, OBSERVATION_CLOCK_SKEW, AnalyticsError,
+    DAY, HOUR, HISTORY_KINDS, OBSERVATION_CLOCK_SKEW, AnalyticsError,
     _daily_analytics, _lookback, _midnight, _wanted_metrics, _with_sleep_goal,
 )
 from .normalize import (
@@ -33,6 +34,8 @@ _METRICS = {
 }
 _TOTALS = {"exercise_minutes", "active_energy", "steps"}
 _WORKOUT_LIMIT = 200
+_HRV = "heart_rate_variability"
+_SAMPLE_LIMIT = 500
 _ACTIVITY_ALIASES = {
     "strength_training": "traditional_strength_training",
     "hiit": "high_intensity_interval_training",
@@ -262,10 +265,33 @@ def _dip_nights(response, dates, zone):
     return nights
 
 
-def _hourly_heart_rate(response, day, zone):
-    _, _, field, unit = _METRICS["heart_rate"]
+def _overnight_nights(response, dates, zone, cutoff, flags):
+    if response.get("unit") != "min":
+        raise AnalyticsError("invalid_sleep_unit")
+    dated = _scoped_dates(response, "nights", "night_ending", dates)
+    counts = Counter(day for day, _ in dated)
+    duplicate_days = {day for day, count in counts.items() if count > 1}
+    if duplicate_days:
+        flags.add("duplicate_sleep_date")
+    nights = []
+    for wake_day, entry in dated:
+        wake = _timestamp(entry.get("wake_time"))
+        try:
+            local_day = wake.astimezone(zone).date() if wake is not None else None
+        except OverflowError:
+            local_day = None
+        if local_day is not None and local_day != wake_day:
+            raise AnalyticsError("request_mismatch", "unavailable")
+        minutes = _number(entry.get("asleep"), flags, "invalid_sleep_value", maximum=1440, allow_zero=False)
+        asleep = minutes / 60 if minutes is not None else None
+        if local_day is not None and _sleep_clocks(entry, wake_day, zone, cutoff, asleep) is not None:
+            nights.append({"start": entry["bedtime"], "end": entry["wake_time"], "asleep_hours": asleep})
+    return nights, duplicate_days
+
+
+def _hourly_rows(response, day, zone, metrics):
     units, hours = response.get("units"), response.get("hours")
-    if not isinstance(units, dict) or units.get(field) != unit:
+    if not isinstance(units, dict) or any(units.get(metric) != _METRICS[metric][3] for metric in metrics):
         raise AnalyticsError("invalid_metric_unit")
     if not isinstance(hours, list):
         raise AnalyticsError("invalid_response")
@@ -283,19 +309,121 @@ def _hourly_heart_rate(response, day, zone):
             raise AnalyticsError("invalid_response") from None
         if start in hourly:
             raise AnalyticsError("invalid_response")
-        aggregate = entry.get(field)
-        avg = aggregate.get("avg") if isinstance(aggregate, dict) else None
-        hourly[start] = avg if type(avg) in (int, float) else None
+        hourly[start] = entry
     return hourly
 
 
-def _read_hourly_heart_rate(ctx, session_id, device, synced, days, zone):
-    hourly = {}
+def _read_hourly(ctx, session_id, device, synced, days, zone, metrics):
+    hourly = {metric: {} for metric in metrics}
     for day in days:
         dates = {"date": day.isoformat()}
-        response = _read(ctx, session_id, "hourly", device, synced, dates, metrics=["heart_rate"])
-        hourly.update(_hourly_heart_rate(response, day, zone))
+        response = _read(ctx, session_id, "hourly", device, synced, dates, metrics=metrics)
+        for start, row in _hourly_rows(response, day, zone, metrics).items():
+            for metric in metrics:
+                aggregate = row.get(metric)
+                avg = aggregate.get("avg") if isinstance(aggregate, dict) else None
+                hourly[metric][start] = avg if type(avg) in (int, float) else None
     return hourly
+
+
+def _has_detailed_heart(device):
+    detailed = device.get("detailed_readings")
+    return isinstance(detailed, list) and all(isinstance(category, str) for category in detailed) and "heart" in detailed
+
+
+def _hrv_samples(response, dates, zone, cutoff, windows):
+    entries = response.get("samples")
+    truncated = response.get("truncated", False)
+    if not isinstance(entries, list) or type(truncated) is not bool:
+        raise AnalyticsError("invalid_response")
+    if truncated or "next_sample_offset" in response or len(entries) > _SAMPLE_LIMIT:
+        raise AnalyticsError("hrv_samples_unavailable", "unavailable")
+    if response.get("metric") != _HRV:
+        raise AnalyticsError("request_mismatch", "unavailable")
+    samples, sources = [], set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise AnalyticsError("invalid_response")
+        if entry.get("metric") != _HRV:
+            raise AnalyticsError("request_mismatch", "unavailable")
+        if entry.get("unit") != _METRICS[_HRV][3]:
+            raise AnalyticsError("invalid_metric_unit")
+        start, end = _timestamp(entry.get("start")), _timestamp(entry.get("end"))
+        value, source = entry.get("value"), entry.get("source", "")
+        if (
+            start is None or end is None or end < start or not isinstance(source, str)
+            or type(value) not in (int, float) or (type(value) is float and not isfinite(value))
+        ):
+            raise AnalyticsError("invalid_response")
+        try:
+            local_day = start.astimezone(zone).date().isoformat()
+        except OverflowError:
+            raise AnalyticsError("invalid_response") from None
+        wire_day = entry["start"][:10]
+        if not (dates["from"] <= wire_day <= dates["to"] and dates["from"] <= local_day <= dates["to"]):
+            raise AnalyticsError("request_mismatch", "unavailable")
+        if end <= cutoff and any(a <= start < b and end <= b for a, b in windows.values()):
+            samples.append((start, end, value))
+            if source:
+                sources.add(source)
+    return samples, sources
+
+
+def _overnight_hours(windows, zone):
+    hours = set()
+    for start, end in windows.values():
+        # overnight_windows has already excluded nights with clock changes.
+        local_hour = start.astimezone(zone).replace(minute=0, second=0, microsecond=0)
+        first = local_hour.astimezone(UTC)
+        if first < start:
+            first += HOUR
+        hours.update(first + offset * HOUR for offset in range((end - first) // HOUR))
+    return hours
+
+
+def _overnight_sample_dates(windows, zone):
+    days = set()
+    for start, end in windows.values():
+        # Each usable window spans at most two dates and excludes its end instant.
+        days.add(start.astimezone(zone).date())
+        days.add((end - timedelta(microseconds=1)).astimezone(zone).date())
+    ordered_days = iter(sorted(days))
+    first = last = next(ordered_days)
+    for day in ordered_days:
+        if day - last > DAY:
+            yield {"from": first.isoformat(), "to": last.isoformat()}
+            first = day
+        last = day
+    yield {"from": first.isoformat(), "to": last.isoformat()}
+
+
+def _read_overnight(ctx, session_id, device, synced, response, dates, day, zone, cutoff, flags, use_samples):
+    from .overnight import overnight, overnight_windows
+
+    nights, duplicate_days = _overnight_nights(response, dates, zone, cutoff, flags)
+    windows = overnight_windows(nights, day, zone, cutoff)
+    # A malformed duplicate may not have supplied an interval for overlap detection.
+    for wake_day in duplicate_days:
+        windows.pop(wake_day, None)
+    if day not in windows:
+        raise AnalyticsError("sleep_windows_unavailable", "unavailable")
+    hours = _overnight_hours(windows, zone)
+    days = sorted({instant.astimezone(zone).date() for instant in hours})
+    metrics = ["heart_rate"] if use_samples else ["heart_rate", _HRV]
+    hourly = _read_hourly(ctx, session_id, device, synced, days, zone, metrics)
+    for metric, values in hourly.items():
+        hourly[metric] = {instant: value for instant, value in values.items() if instant in hours and value is not None}
+    if use_samples:
+        samples, sources = [], set()
+        for sample_dates in _overnight_sample_dates(windows, zone):
+            response = _read(ctx, session_id, "samples", device, synced, sample_dates, metrics=[_HRV])
+            batch, batch_sources = _hrv_samples(response, sample_dates, zone, cutoff, windows)
+            samples.extend(batch)
+            sources.update(batch_sources)
+            if len(sources) > 1:
+                raise AnalyticsError("hrv_samples_unavailable", "unavailable")
+        return overnight(windows, day, zone, hourly["heart_rate"], samples=samples)
+    return overnight(windows, day, zone, hourly["heart_rate"], hrv_hourly=hourly[_HRV])
 
 
 def _workout_summary(entry):
@@ -341,13 +469,14 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     _authorize(ctx, session_id)
     args = _with_sleep_goal(ctx, args)
     kind = args["kind"]
-    is_dip = kind == "heart_rate_dip"
+    require_all = kind in ("heart_rate_dip", "overnight")
+    use_samples = kind == "overnight" and args.get("use_hrv_samples") is True
     wanted = _wanted_metrics(args)
     envelope["missing_categories"] = list(wanted)
     overview = _dispatch(ctx, session_id, {"action": "overview"})
     device, metrics = _select(
-        overview, args.get("device_id"), wanted, require_all=is_dip,
-        missing_categories=envelope["missing_categories"] if is_dip else None,
+        overview, args.get("device_id"), wanted, require_all=require_all,
+        missing_categories=envelope["missing_categories"] if require_all else None,
     )
     name, synced = device.get("name"), _sync(device.get("last_sync"))
     if not isinstance(name, str) or not name.strip() or synced is None:
@@ -389,13 +518,16 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     })
     envelope["provenance"]["observed_at"] = synced.isoformat()
     envelope["missing_categories"] = [metric for metric in wanted if metric not in metrics]
+    if use_samples and not _has_detailed_heart(device):
+        raise AnalyticsError("hrv_samples_unavailable", "unavailable")
     if cutoff <= (start if kind in HISTORY_KINDS else day_start):
         raise AnalyticsError("date_not_synced", "unavailable")
 
     rows, data = {}, None
     sessions, complete = None, False
-    last = min(day, sync_day).isoformat()
-    for action in ("daily", "sleep", "workouts"):
+    last = day.isoformat() if kind == "overnight" else min(day, sync_day).isoformat()
+    actions = ("sleep",) if kind == "overnight" else ("daily", "sleep", "workouts")
+    for action in actions:
         requested = [metric for metric in metrics if _METRICS[metric][1] == action]
         if not requested:
             continue
@@ -405,12 +537,16 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
         response = _read(ctx, session_id, action, device, synced, dates, **options)
         if action == "daily":
             _daily_rows(response, dates, requested, rows, flags)
-        elif action == "sleep" and is_dip:
+        elif kind == "heart_rate_dip":
             from .dip import heart_rate_dip, windows
 
             bounds = windows(_dip_nights(response, dates, device_zone), day, device_zone, cutoff)
-            hourly = _read_hourly_heart_rate(ctx, session_id, device, synced, (first, day), device_zone)
-            data = heart_rate_dip(bounds, hourly, device_zone)
+            hourly = _read_hourly(ctx, session_id, device, synced, (first, day), device_zone, ["heart_rate"])
+            data = heart_rate_dip(bounds, hourly["heart_rate"], device_zone)
+        elif kind == "overnight":
+            data = _read_overnight(
+                ctx, session_id, device, synced, response, dates, day, device_zone, cutoff, flags, use_samples,
+            )
         elif action == "sleep":
             _sleep_rows(
                 response, dates, rows, flags, zone=device_zone, cutoff=cutoff, include_timing=kind == "sleep",
@@ -427,17 +563,18 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
 
     # Conduit resolves which profile it reads on every call.
     current, current_metrics = _select(
-        _dispatch(ctx, session_id, {"action": "overview"}), args.get("device_id"), wanted, require_all=is_dip,
+        _dispatch(ctx, session_id, {"action": "overview"}), args.get("device_id"), wanted, require_all=require_all,
     )
     if (
         any(current.get(key) != device[key] for key in ("id", "name", "time_zone"))
         or current_metrics != metrics or _sync(current.get("last_sync")) != synced
+        or (use_samples and not _has_detailed_heart(current))
     ):
         raise AnalyticsError("access_changed", "unavailable")
 
     if kind in HISTORY_KINDS:
         data = history(kind, rows, day, args.get("days", 28), args.get("metric"), args.get("series", False))
-    elif kind not in ("workouts", "heart_rate_dip"):
+    elif kind not in ("workouts", "heart_rate_dip", "overnight"):
         data = _daily_analytics(args, rows, day, sessions=sessions, complete=complete)
     envelope["provenance"]["metrics"] = metrics
     envelope.update(status="ok", data=data, quality_flags=sorted(flags))

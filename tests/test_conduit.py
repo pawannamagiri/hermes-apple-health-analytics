@@ -19,6 +19,10 @@ SESSION = "synthetic-session"
 ZONE = ZoneInfo("America/Chicago")
 DIP_DAY = date(2026, 3, 7)
 DIP_PRIOR = (DIP_DAY - timedelta(days=1)).isoformat()
+OVERNIGHT_DAY = date(2026, 3, 7)
+HRV = "heart_rate_variability"
+EARLY_SAMPLE_DATES = ("2026-02-06", "2026-02-07")
+RECENT_SAMPLE_DATES = ("2026-03-05", "2026-03-07")
 
 
 def device(*categories, **changes):
@@ -65,6 +69,8 @@ class Conduit:
             else:
                 dates = {"from": query["from"], "to": query["to"]}
                 content = self.responses[action]
+                if action == "samples":
+                    content = content[query["from"], query["to"]]
             response = {
                 "ok": True, "device": selected["name"],
                 "last_sync": selected["last_sync"].split()[0] + " (59 min ago)",
@@ -88,6 +94,34 @@ def dip_conduit(*devices):
             bpm = 75 if day == DIP_PRIOR and hour < 22 else 60
             hours.append({"hour": f"{hour:02d}:00", "heart_rate": {"avg": bpm, "min": bpm - 5, "max": bpm + 5}})
         ctx.responses["hourly"][day] = {"units": {"heart_rate": "count/min"}, "hours": hours}
+    return ctx
+
+
+def overnight_conduit():
+    ctx = Conduit(device("sleep", "heart", detailed_readings=["heart"]))
+    ctx.responses["sleep"] = {"unit": "min", "nights": [
+        {"night_ending": "2026-02-07", "bedtime": "2026-02-06T23:30:00-06:00",
+         "wake_time": "2026-02-07T06:00:00-06:00", "asleep": 360},
+        {"night_ending": "2026-03-06", "bedtime": "2026-03-05T22:30:00-06:00",
+         "wake_time": "2026-03-06T06:00:00-06:00", "asleep": 420},
+        {"night_ending": "2026-03-07", "bedtime": "2026-03-06T22:30:00-06:00",
+         "wake_time": "2026-03-07T06:30:00-06:00", "asleep": 450},
+    ]}
+    ctx.responses["hourly"] = {
+        day: {"units": {"heart_rate": "count/min", HRV: "ms"}, "hours": [
+            {"hour": f"{hour:02d}:00", "heart_rate": {"avg": 60}, HRV: {"avg": 42}}
+            for hour in (*range(6), 23)
+        ]}
+        for day in ("2026-02-07", "2026-03-05", "2026-03-06", "2026-03-07")
+    }
+    ctx.responses["samples"] = {
+        (first, last): {"metric": HRV, "samples": [
+            {"start": f"{last}T{clock}:00-06:00", "end": f"{last}T{clock}:59-06:00",
+             "metric": HRV, "value": value, "unit": "ms", "source": "private source"}
+            for clock, value in (("00:00", 30), ("03:00", 40), ("05:00", 50))
+        ]}
+        for first, last in (EARLY_SAMPLE_DATES, RECENT_SAMPLE_DATES)
+    }
     return ctx
 
 
@@ -378,6 +412,125 @@ class ConduitTests(unittest.TestCase):
                 with self.assertRaises(AnalyticsError):
                     self.apply(ctx, "heart_rate_dip", day=DIP_DAY)
                 self.assert_actions(ctx, "overview", "sleep", "hourly")
+
+    def test_overnight_reads_hourly_only_for_dates_with_full_eligible_hours(self):
+        ctx = overnight_conduit()
+        duplicate = {"night_ending": "2026-03-03", "bedtime": "2026-03-02T22:00:00-06:00",
+                     "wake_time": "2026-03-03T06:00:00-06:00", "asleep": 450}
+        ctx.responses["sleep"]["nights"].extend([duplicate, duplicate, {"night_ending": "2026-03-04"}])
+        result = self.apply(ctx, "overnight", day=OVERNIGHT_DAY)
+        self.assert_actions(ctx, "overview", "sleep", "hourly", "hourly", "hourly", "hourly", "overview")
+        self.assertEqual([call[2] for call in ctx.calls[1:-1]], [
+            {"action": "sleep", "device": DEVICE_ID, "from": "2026-02-07", "to": "2026-03-07"},
+            *({"action": "hourly", "device": DEVICE_ID, "date": day, "metrics": ["heart_rate", HRV]}
+              for day in ("2026-02-07", "2026-03-05", "2026-03-06", "2026-03-07")),
+        ])
+        self.assertIn("duplicate_sleep_date", result["quality_flags"])
+        self.assertEqual(result["provenance"]["metrics"], ["sleep", "heart_rate", HRV])
+        self.assertEqual(result["data"]["heart_rate"]["value"], 60)
+        self.assertEqual(result["data"]["hrv_sdnn"]["value"], 42)
+
+    def test_overnight_rejects_a_night_overlapping_a_duplicate_interval(self):
+        ctx = overnight_conduit()
+        ctx.responses["sleep"]["nights"].append({
+            "night_ending": "2026-03-06", "bedtime": "2026-03-06T18:00:00-06:00",
+            "wake_time": "2026-03-06T23:45:00-06:00", "asleep": 330,
+        })
+        with self.assertRaisesRegex(AnalyticsError, "sleep_windows_unavailable"):
+            self.apply(ctx, "overnight", day=OVERNIGHT_DAY)
+        self.assert_actions(ctx, "overview", "sleep")
+
+    def test_overnight_excludes_duplicate_wake_date_with_missing_wake_time(self):
+        ctx = overnight_conduit()
+        ctx.responses["sleep"]["nights"].append({"night_ending": OVERNIGHT_DAY.isoformat()})
+        with self.assertRaisesRegex(AnalyticsError, "sleep_windows_unavailable"):
+            self.apply(ctx, "overnight", day=OVERNIGHT_DAY)
+        self.assert_actions(ctx, "overview", "sleep")
+
+    def test_overnight_reads_samples_per_contiguous_date_range_and_filters_to_nights(self):
+        ctx = overnight_conduit()
+        ctx.responses["samples"][RECENT_SAMPLE_DATES]["samples"].append({
+            "start": "2026-03-07T23:59:30-06:00", "end": "2026-03-08T00:00:30-06:00",
+            "metric": HRV, "value": 400, "unit": "ms", "source": "other private source",
+        })
+        result = self.apply(ctx, "overnight", day=OVERNIGHT_DAY, use_hrv_samples=True)
+        self.assert_actions(
+            ctx, "overview", "sleep", "hourly", "hourly", "hourly", "hourly", "samples", "samples", "overview",
+        )
+        self.assertEqual([call[2]["metrics"] for call in ctx.calls[2:6]], [["heart_rate"]] * 4)
+        self.assertEqual([call[2] for call in ctx.calls[6:8]], [
+            {"action": "samples", "device": DEVICE_ID, "from": first, "to": last, "metrics": [HRV]}
+            for first, last in (EARLY_SAMPLE_DATES, RECENT_SAMPLE_DATES)
+        ])
+        self.assertEqual(result["data"]["heart_rate"]["value"], 60)
+        hrv = result["data"]["hrv_sdnn"]
+        self.assertEqual((hrv["value"], hrv["observed_n"], hrv["prior_n"]), (40, 3, 1))
+        self.assertNotIn("2026-03-07T03:00:00-06:00", json.dumps(result))
+
+    def test_overnight_sample_read_excludes_midnight_wake_date(self):
+        ctx = overnight_conduit()
+        ctx.responses["sleep"]["nights"][-1].update(
+            bedtime="2026-03-06T16:00:00-06:00", wake_time="2026-03-07T00:00:00-06:00",
+        )
+        ctx.responses["samples"]["2026-03-05", "2026-03-06"] = {"metric": HRV, "samples": []}
+        self.apply(ctx, "overnight", day=OVERNIGHT_DAY, use_hrv_samples=True)
+        self.assertEqual(ctx.calls[-2][2], {
+            "action": "samples", "device": DEVICE_ID, "from": "2026-03-05", "to": "2026-03-06", "metrics": [HRV],
+        })
+
+    def test_overnight_requires_detailed_heart_scope_before_any_data_read(self):
+        for detailed in (["sleep"], "heart", ["heart", None]):
+            with self.subTest(detailed=detailed):
+                ctx = overnight_conduit()
+                ctx.overview["devices"][0]["detailed_readings"] = detailed
+                with self.assertRaisesRegex(AnalyticsError, "hrv_samples_unavailable") as raised:
+                    self.apply(ctx, "overnight", day=OVERNIGHT_DAY, use_hrv_samples=True)
+                self.assertEqual(raised.exception.status, "unavailable")
+                self.assert_actions(ctx, "overview")
+
+    def test_overnight_discards_result_when_detailed_heart_scope_is_revoked(self):
+        ctx = overnight_conduit()
+        ctx.after = {"ok": True, "devices": [device("sleep", "heart", detailed_readings=[])]}
+        with patch("health_analytics.mobile._now", return_value=NOW):
+            result = json.loads(health_analytics(ctx, {
+                "kind": "overnight", "date": OVERNIGHT_DAY.isoformat(), "use_hrv_samples": True,
+            }, session_id=SESSION))
+        self.assert_actions(
+            ctx, "overview", "sleep", "hourly", "hourly", "hourly", "hourly", "samples", "samples", "overview",
+        )
+        self.assertEqual((result["status"], result["code"], result["data"]), ("unavailable", "access_changed", None))
+        self.assertEqual(result["provenance"]["metrics"], [])
+
+    def test_overnight_rejects_mixed_sample_sources_across_date_ranges(self):
+        ctx = overnight_conduit()
+        for sample in ctx.responses["samples"][RECENT_SAMPLE_DATES]["samples"]:
+            sample["source"] = "other private source"
+        with self.assertRaisesRegex(AnalyticsError, "hrv_samples_unavailable"):
+            self.apply(ctx, "overnight", day=OVERNIGHT_DAY, use_hrv_samples=True)
+        self.assert_actions(ctx, "overview", "sleep", "hourly", "hourly", "hourly", "hourly", "samples", "samples")
+
+    def test_overnight_checks_both_wire_and_device_sample_dates(self):
+        for start in ("2026-02-08T05:00:00Z", "2026-02-06T05:00:00Z"):
+            with self.subTest(start=start):
+                ctx = overnight_conduit()
+                ctx.responses["samples"][EARLY_SAMPLE_DATES]["samples"].append({
+                    "start": start, "end": start, "metric": HRV, "value": 40, "unit": "ms",
+                })
+                with self.assertRaisesRegex(AnalyticsError, "request_mismatch") as raised:
+                    self.apply(ctx, "overnight", day=OVERNIGHT_DAY, use_hrv_samples=True)
+                self.assertEqual(raised.exception.status, "unavailable")
+                self.assert_actions(ctx, "overview", "sleep", "hourly", "hourly", "hourly", "hourly", "samples")
+
+    def test_overnight_rejects_truncation_or_excess_samples_in_any_response(self):
+        for extra in ({"truncated": True}, {"next_sample_offset": 500}, {"samples": [None] * 501}):
+            with self.subTest(fields=tuple(extra)):
+                ctx = overnight_conduit()
+                ctx.responses["samples"][RECENT_SAMPLE_DATES].update(extra)
+                with self.assertRaisesRegex(AnalyticsError, "hrv_samples_unavailable"):
+                    self.apply(ctx, "overnight", day=OVERNIGHT_DAY, use_hrv_samples=True)
+                self.assert_actions(
+                    ctx, "overview", "sleep", "hourly", "hourly", "hourly", "hourly", "samples", "samples",
+                )
 
     def test_recovery_uses_explicit_device_and_one_daily_read_plus_sleep(self):
         ctx = Conduit(device("heart", "sleep"), device("heart", id="another-device"))

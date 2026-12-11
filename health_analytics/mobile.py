@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "0.10.0"
+ALGORITHM_VERSION = "0.11.0"
 DAY = timedelta(days=1)
 HOUR = timedelta(hours=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
@@ -22,6 +22,7 @@ KIND_METRICS = {
     "sleep": ("sleep",),
     "recovery": ("sleep", "heart_rate_variability", "resting_heart_rate"),
     "heart_rate_dip": ("sleep", "heart_rate"),
+    "overnight": ("sleep", "heart_rate", "heart_rate_variability"),
     "strain": ("exercise_minutes", "active_energy"),
     "workouts": ("workouts",),
     "trend": (),
@@ -43,6 +44,8 @@ TOOL_SCHEMA = {
         "Summarize shared health data from this profile's configured source using Apple Health assumptions. "
         "Use heart_rate_dip for the estimated percentage drop in heart rate overnight relative to the preceding waking period. "
         "It requires shared sleep and heart rate. "
+        "Use overnight for sleep-window heart rate and SDNN heart rate variability. "
+        "Mobile covers the requested wake date only. "
         "For a pending Mobile result, retry with its request_id "
         "and the same resolved date, timezone and options. "
         "If the result reports time_zone_mismatch, start a new request with the phone's time zone."
@@ -58,6 +61,10 @@ TOOL_SCHEMA = {
             "days": {"type": "integer", "minimum": 7, "maximum": 90, "description": "Trend and patterns only. Defaults to 28."},
             "metric": {"type": "string", "enum": list(TREND_METRICS), "description": "Required for trend."},
             "series": {"type": "boolean", "description": "Include daily points for trend."},
+            "use_hrv_samples": {
+                "type": "boolean",
+                "description": "Overnight with Conduit only. Set to true to read detailed SDNN samples only if the user explicitly requests it.",
+            },
             "target_hours": {
                 "type": "number", "minimum": 4, "maximum": 12,
                 "description": (
@@ -141,6 +148,8 @@ def _validate(args):
         if args.get("metric") not in TREND_METRICS or type(args.get("series", False)) is not bool:
             raise AnalyticsError("invalid_arguments")
     elif {"metric", "series"} & args.keys():
+        raise AnalyticsError("invalid_arguments")
+    if "use_hrv_samples" in args and (kind != "overnight" or type(args["use_hrv_samples"]) is not bool):
         raise AnalyticsError("invalid_arguments")
     if "days" in args:
         days = args["days"]
@@ -337,7 +346,7 @@ def _wanted_metrics(args):
     return KIND_METRICS[kind]
 
 
-def _lookback(args, metrics):
+def _lookback(args, metrics, *, mobile=False):
     kind = args["kind"]
     if kind in HISTORY_KINDS:
         return args.get("days", 28) - 1
@@ -348,6 +357,8 @@ def _lookback(args, metrics):
 
     from .scores import DEBT_NIGHTS, PRIOR_DAYS
 
+    if kind == "overnight":
+        return 0 if mobile else PRIOR_DAYS
     if (
         kind in SLEEP_TARGET_KINDS and "sleep" in metrics
         and "target_hours" not in args and "sleep_goal_hours" not in args
@@ -387,9 +398,7 @@ def _hourly_heart_rates(buckets, series, start, cutoff, zone):
     return hourly
 
 
-def _mobile_heart_rate_dip(payload, start, day, zone, cutoff):
-    from .dip import heart_rate_dip, windows
-
+def _hourly_sleep_data(payload, start, zone, cutoff):
     metrics = payload.get("metrics")
     heart_rate = metrics.get("heart_rate") if isinstance(metrics, dict) else None
     if not isinstance(heart_rate, dict) or heart_rate.get("unit") not in ("bpm", "count/min"):
@@ -401,8 +410,28 @@ def _mobile_heart_rate_dip(payload, start, day, zone, cutoff):
     if not isinstance(nights, list) or not all(isinstance(night, dict) for night in nights):
         raise AnalyticsError("invalid_response")
     hourly = _hourly_heart_rates(payload.get("buckets"), heart_rate.get("series"), start, cutoff, zone)
+    return nights, hourly
+
+
+def _mobile_heart_rate_dip(payload, start, day, zone, cutoff):
+    from .dip import heart_rate_dip, windows
+
+    nights, hourly = _hourly_sleep_data(payload, start, zone, cutoff)
     bounds = windows(nights, day, zone, cutoff)
     return heart_rate_dip(bounds, hourly, zone)
+
+
+def _mobile_overnight(payload, metrics, start, day, zone, cutoff):
+    from .overnight import overnight, overnight_windows
+
+    nights, heart_rates = _hourly_sleep_data(payload, start, zone, cutoff)
+    hrv = payload["metrics"].get("heart_rate_variability") if "heart_rate_variability" in metrics else None
+    hrv_hourly = None
+    if isinstance(hrv, dict) and hrv.get("unit") == "ms" and hrv.get("series") is not None:
+        hrv_hourly = _hourly_heart_rates(payload.get("buckets"), hrv["series"], start, cutoff, zone)
+
+    windows = overnight_windows(nights, day, zone, cutoff)
+    return overnight({day: windows[day]}, day, zone, heart_rates, hrv_hourly)
 
 
 def _daily_analytics(args, rows, day, *, sessions=None, complete=False):
@@ -482,15 +511,18 @@ def _apply(ctx, args, envelope, source, session_id):
             args = _with_profile_peak(ctx, args)
         apply_conduit(ctx, args, envelope, zone, day, now, session_id)
         return
+    if args.get("use_hrv_samples"):
+        raise AnalyticsError("invalid_arguments")
 
     today = now.astimezone(zone).date()
     kind = args["kind"]
-    interval = "hour" if kind == "heart_rate_dip" else "day"
+    hourly = kind in ("heart_rate_dip", "overnight")
+    interval = "hour" if hourly else "day"
     day = day or (today - DAY if kind in HISTORY_KINDS else today)
     if day > today:
         raise AnalyticsError("future_date")
     wanted = _wanted_metrics(args)
-    lookback = _lookback(args, ())
+    lookback = _lookback(args, (), mobile=True)
     try:
         first = day - timedelta(days=lookback)
         day_start = _midnight(day, zone)
@@ -527,10 +559,10 @@ def _apply(ctx, args, envelope, source, session_id):
     profile, scopes = _access(devices)
     selected = args.get("device_id")
     candidates = {key: scope for key, scope in scopes.items() if selected is None or key == selected}
-    minimum_metrics = len(wanted) if kind == "heart_rate_dip" else 1
-    choices = [key for key, scope in candidates.items() if len(scope.intersection(wanted)) >= minimum_metrics]
+    required = {"sleep", "heart_rate"} if hourly else set()
+    choices = [key for key, scope in candidates.items() if required <= scope and scope.intersection(wanted)]
     if not choices:
-        if kind == "heart_rate_dip" and len(candidates) == 1:
+        if hourly and len(candidates) == 1:
             scope = next(iter(candidates.values()))
             envelope["missing_categories"] = [metric for metric in wanted if metric not in scope]
         raise AnalyticsError("no_health_access", "unavailable")
@@ -540,7 +572,7 @@ def _apply(ctx, args, envelope, source, session_id):
     metrics = [metric for metric in wanted if metric in scopes[device_id]]
     envelope["missing_categories"] = [metric for metric in wanted if metric not in metrics]
 
-    granted_lookback = _lookback(args, metrics)
+    granted_lookback = _lookback(args, metrics, mobile=True)
     try:
         if granted_lookback != lookback:
             first = day - timedelta(days=granted_lookback)
@@ -579,7 +611,7 @@ def _apply(ctx, args, envelope, source, session_id):
     payload, observed = _result_payload(receipt, start, end, received_at, zone, interval)
     if observed is not None:
         envelope["provenance"]["observed_at"] = observed.isoformat()
-    if kind == "heart_rate_dip":
+    if hourly:
         from .normalize import _summary_zone
 
         summary_zone = zone
@@ -590,7 +622,11 @@ def _apply(ctx, args, envelope, source, session_id):
             summary_zone = _summary_zone(payload["time_zone"], zone, first, day, zone_flags)
             if zone_flags:
                 raise AnalyticsError(next(iter(zone_flags)), "unavailable")
-        data, flags = _mobile_heart_rate_dip(payload, start, day, summary_zone, end), []
+        if kind == "overnight":
+            data = _mobile_overnight(payload, metrics, start, day, summary_zone, end)
+            flags = ["overnight_history_unavailable"]
+        else:
+            data, flags = _mobile_heart_rate_dip(payload, start, day, summary_zone, end), []
     else:
         data, flags = _analytics(args, payload, metrics, first, day, zone, end)
     if observed is None:
