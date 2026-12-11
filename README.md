@@ -51,7 +51,8 @@ Conduit requires a main conversation with a session ID. The plugin refuses deleg
 | `sleep` | Sleep | Sleep score, target, continuity, deep and REM comparisons, timing consistency, seven-night shortfall and net debt, and a next-night scenario |
 | `heart_rate_dip` | Sleep and heart rate | Estimated overnight percentage change, waking and overnight means, and hourly coverage |
 | `overnight` | Sleep, heart rate and HRV when available | Mean overnight heart rate, median SDNN, coverage and Conduit personal baselines |
-| `recovery` | Resting heart rate, HRV, sleep | Relative autonomic score, signal weights, baselines, differences and sleep context |
+| `recovery` | Resting heart rate, HRV, sleep. Add respiratory rate and wrist temperature with `include_vitals: true` | Relative autonomic score, signal weights, baselines, differences and sleep context |
+| `vitals` | Respiratory rate and wrist temperature, or just the selected metric | Daily values, prior medians, quartiles, differences and coverage |
 | `strain` | Exercise minutes, active energy. A request using `max_hr_bpm` or `use_profile_peak: true` also reads workouts and resting heart rate | Personal activity-volume rank, optional cardiovascular load by workout and a 7 vs 21 day comparison |
 | `workouts` | Workouts | Sessions starting that day, duration, mean/peak HR and effort × minutes when available |
 | `trend` | One metric | Distribution, coverage and change between first and last thirds, optional observed daily points |
@@ -133,6 +134,14 @@ Some devices supply individual HRV measurements without hourly HRV averages. **O
 
 For a null HRV value, check `hrv_sdnn.method`, `observed_n` and `both_halves`. The calculation needs at least three observations spread across both halves of the night. A detailed request can return `hrv_samples_unavailable` when sharing is off, the response is truncated or several recording sources are present. The default request still works with hourly summaries alone.
 
+### Compare respiratory rate and wrist temperature
+
+Ask “How does my breathing rate today compare with usual?” Use `{"kind":"vitals","metric":"respiratory_rate"}`. Choose `wrist_temperature` for temperature alone. Omit `metric` to check both. This request uses daily summaries and needs no heart or sleep data.
+
+For “What’s my recovery score, and how do my breathing rate and wrist temperature compare with usual?”, use `{"kind":"recovery","include_vitals":true}`. The same comparisons appear in `data.vitals` with zero scoring weight. Ordinary recovery calls omit them.
+
+Each comparison needs 14 measured days in the preceding 28 calendar days. Check `prior_n` and `reason` when a comparison is missing. An incomplete day can change as new readings arrive. The [vitals method](docs/METHODS.md#daily-vitals) uses daily data. The connector cannot confirm that every reading belongs to the same sleep interval.
+
 ### Check sleep debt
 
 Ask “How much sleep did I miss against my goal this week?” Use `{"kind":"sleep"}` for the seven wake dates ending today. For a historical calculation, set `date` to the **last wake date to include**.
@@ -177,7 +186,7 @@ Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart
 
 ## Read the contract
 
-Schema version 1 and algorithm version 0.11.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 0.12.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
 
 - `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
 - `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.
@@ -186,7 +195,7 @@ Schema version 1 and algorithm version 0.11.0 identify the output contract and c
 
 ## Privacy and boundaries
 
-Sleep scoring uses 28 prior dates with a saved or explicit base goal and up to 35 with automatic estimation. In recovery, Conduit requests only the preceding 28 dates plus the selected date for heart metrics. Mobile uses one shared date range for every granted metric in a request, including an extra boundary day for sleep. The recovery baseline always uses 28 prior dates.
+Sleep scoring uses 28 prior dates with a saved or explicit base goal and up to 35 with automatic estimation. In recovery, Conduit requests only the preceding 28 dates plus the selected date for heart metrics and any requested vitals. Mobile uses one shared date range for every granted metric in a request, including an extra boundary day for sleep. Standalone `vitals` uses 29 dates on both connectors. Recovery and vitals baselines always use 28 prior dates.
 
 The default source calls only `mobile_devices`, `mobile_health_summary` and `mobile_request_result` through Hermes. It intersects categories with current grants and checks returned access again. The optional source calls only `conduit_health` for its permission and freshness overview and relevant daily, hourly, sleep or workout summaries. It rechecks the overview before returning results. That overview includes metadata about other shared categories, which the plugin discards.
 

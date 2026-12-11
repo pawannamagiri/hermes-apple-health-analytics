@@ -256,6 +256,82 @@ class MobileTests(unittest.TestCase):
             "metrics": ["resting_heart_rate"], "interval": "day",
         })
 
+    def test_vitals_requests_only_selected_granted_metrics_for_today_and_28_prior_days(self):
+        respiratory, wrist = "respiratory_rate", "wrist_temperature"
+        payload = {
+            "buckets": [{"start": "2026-03-09T00:00:00Z", "end": "2026-03-09T16:00:00Z"}],
+            "metrics": {
+                respiratory: {"unit": "breaths/min", "series": [15.2]},
+                wrist: {"unit": "°C", "series": [34.7]},
+            },
+        }
+        cases = (
+            ([wrist, respiratory], {}, [respiratory, wrist], []),
+            ([wrist, respiratory], {"metric": wrist}, [wrist], []),
+            ([wrist, respiratory], {"metric": respiratory}, [respiratory], []),
+            ([respiratory], {}, [respiratory], [wrist]),
+            ([wrist], {}, [wrist], [respiratory]),
+        )
+        for grants, options, metrics, missing in cases:
+            with self.subTest(grants=grants, options=options):
+                ctx = Connector(device(["sleep", "steps", *grants]))
+                ctx.change_receipt = lambda receipt: receipt["result"]["data"].update(payload)
+                result = self.run_tool(ctx, kind="vitals", timezone="UTC", **options)
+                self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(result["date"], "2026-03-09")
+                self.assertEqual([name for name, _ in ctx.calls], ["mobile_devices", "mobile_health_summary"])
+                self.assertEqual(ctx.saved_query, {
+                    "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
+                    "metrics": metrics, "interval": "day",
+                })
+                self.assertEqual(result["provenance"]["metrics"], metrics)
+                self.assertEqual(result["missing_categories"], missing)
+                data = result["data"]
+                wanted = [options["metric"]] if options else [respiratory, wrist]
+                self.assertEqual([metric for metric in data if metric in (respiratory, wrist)], wanted)
+                for metric in metrics:
+                    self.assertEqual(data[metric]["value"], payload["metrics"][metric]["series"][0])
+                for metric in missing:
+                    self.assertIsNone(data[metric]["value"])
+                    self.assertEqual(data[metric]["reason"], "missing_value")
+
+    def test_recovery_adds_vitals_only_when_requested_and_preserves_score(self):
+        recovery_metrics = ["sleep", "heart_rate_variability", "resting_heart_rate"]
+        vitals_metrics = ["respiratory_rate", "wrist_temperature"]
+        ctx = Connector(device(["steps", *vitals_metrics, *recovery_metrics]))
+        days = [NOW.date() - timedelta(days=offset) for offset in range(14, -1, -1)]
+        payload = {
+            "buckets": [
+                {"start": f"{day}T00:00:00Z", "end": f"{day + timedelta(days=1)}T00:00:00Z"}
+                for day in days[:-1]
+            ] + [{"start": f"{days[-1]}T00:00:00Z", "end": NOW.isoformat()}],
+            "metrics": {
+                "heart_rate_variability": {"unit": "ms", "series": [50] * 14 + [55]},
+                "resting_heart_rate": {"unit": "bpm", "series": [65] * 14 + [62]},
+                "respiratory_rate": {"unit": "breaths/min", "series": [15] * 14 + [16]},
+                "wrist_temperature": {"unit": "°C", "series": [34] * 14 + [35]},
+            },
+        }
+        ctx.change_receipt = lambda receipt: receipt["result"]["data"].update(payload)
+        options = {"kind": "recovery", "timezone": "UTC", "target_hours": 8}
+
+        ordinary = self.run_tool(ctx, **options)
+        self.assertEqual(ordinary["status"], "ok", ordinary)
+        self.assertEqual(ctx.saved_query["metrics"], recovery_metrics)
+        self.assertNotIn("vitals", ordinary["data"])
+        self.assertIsNotNone(ordinary["data"]["score"])
+        self.assertEqual(self.run_tool(ctx, **options, include_vitals=False), ordinary)
+        self.assertEqual(ctx.saved_query["metrics"], recovery_metrics)
+
+        ctx.calls.clear()
+        combined = self.run_tool(ctx, **options, include_vitals=True)
+        self.assertEqual(combined["status"], "ok", combined)
+        self.assertEqual([name for name, _ in ctx.calls], ["mobile_devices", "mobile_health_summary"])
+        self.assertEqual(ctx.saved_query["metrics"], recovery_metrics + vitals_metrics)
+        vitals = self.run_tool(ctx, kind="vitals", timezone="UTC")
+        self.assertEqual(vitals["status"], "ok", vitals)
+        self.assertEqual(combined["data"], {**ordinary["data"], "vitals": vitals["data"]})
+
     def test_sleep_goal_precedence_and_queries_across_profiles(self):
         first, second = (Connector(device(["sleep"])) for _ in range(2))
         first.settings["sleep_goal_hours"] = 7.5
@@ -793,7 +869,7 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.11.0")
+        self.assertEqual(opted_in["algorithm_version"], "0.12.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])
@@ -872,6 +948,11 @@ class MobileTests(unittest.TestCase):
         invalid = (
             {"kind": []}, {"kind": "trend"}, {"kind": "trend", "metric": "workouts"},
             {"kind": "trend", "metric": "steps", "series": 1}, {"kind": "sleep", "metric": "sleep"},
+            *({"kind": "vitals", "metric": metric} for metric in ("steps", "heart_rate_variability", None)),
+            {"kind": "vitals", "series": False}, {"kind": "vitals", "days": 28},
+            {"kind": "recovery", "metric": "respiratory_rate"},
+            {"kind": "sleep", "include_vitals": True}, {"kind": "vitals", "include_vitals": False},
+            *({"kind": "recovery", "include_vitals": opt_in} for opt_in in (1, "true", None)),
             {"kind": "patterns", "series": True}, {"kind": "patterns", "days": True},
             {"kind": "patterns", "days": 91}, {"kind": "recovery", "target_hours": float("nan")},
             {"kind": "strain", "target_hours": 8}, {"kind": "workouts", "days": 7},

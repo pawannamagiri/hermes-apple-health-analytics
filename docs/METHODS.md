@@ -1,4 +1,4 @@
-# Methods and limitations · algorithm 0.11.0
+# Methods and limitations · algorithm 0.12.0
 
 These are descriptive estimates for adults. All weights, stability floors, fallback values, windows and coverage thresholds below are engineering decisions. The references support the choice of signals or describe their limitations. They do not validate this score scale. No diagnostic thresholds, population percentiles, medication guidance or training prescriptions are implied.
 
@@ -147,6 +147,16 @@ For each positive signal with a current value and at least 14 valid prior days, 
 * Component = 50 + 50 × tanh(z / 2). A reading at the transformed median gives 50. The score is the equally weighted mean of eligible components. One signal is allowed, with reduced evidence. Zero signals gives null. Displayed medians and deltas use original units, so log-space centering can differ slightly for even sample sizes.
 
 Sleep appears as context with zero recovery weight, avoiding an assumed causal penalty or double counting. This estimate does not establish readiness, fatigue, illness, or adequate rest between specific workouts. Higher HRV can occur during positive adaptation and during overload. See [Bellenger et al.](https://pubmed.ncbi.nlm.nih.gov/26888648/). There is no reliable overnight alignment for day-level respiration, temperature and heart rate. They cannot isolate psychological or physiological stress from activity, posture, illness and arousal. See the [ambulatory HRV study](https://pubmed.ncbi.nlm.nih.gov/38684167/).
+
+## Daily vitals
+
+Version 0.12.0 adds `vitals` and the optional `include_vitals` field on recovery requests. These share one calculation. The connector supplies daily respiratory rate in breaths per minute and absolute wrist temperature in degrees Celsius. Conduit uses the daily `avg` and Mobile uses the daily series. Neither path interpolates missing days or substitutes a previous value.
+
+For each metric separately, use one valid value per date from D−28 through D−1. Report the number of measured days as `prior_n`. With at least 14, compute the median and the 25th and 75th percentiles using linear interpolation at zero-based positions (n−1)p in sorted order. Report `delta` as the value on D minus the prior median, in the original unit. Round only after calculation. With fewer than 14 days, leave all reference values and the difference null. If D is missing, keep any qualified baseline and return a null difference. The quartiles describe past observations. They do not define a healthy range.
+
+The 14-day minimum is a coverage rule. [Apple records absolute sleeping wrist temperature](https://developer.apple.com/documentation/healthkit/hkquantitytypeidentifier/applesleepingwristtemperature) and Health displays changes using its own baseline. [Environment, device fit and physiology](https://support.apple.com/en-us/102674) can affect these readings. The plugin’s median can differ from Apple's reference. Wrist temperature cannot establish core temperature.
+
+[HealthKit respiratory rate](https://developer.apple.com/documentation/healthkit/hkquantitytypeidentifier/respiratoryrate) can include readings from different contexts. [Research on nighttime respiratory rate](https://pmc.ncbi.nlm.nih.gov/articles/PMC8443549/) used sleep-specific measurements. Daily summaries cannot reliably isolate that interval. Partial days and changes in sources or sampling times can also affect comparisons. Neither measure has a validated directional weight for this recovery formula. Both contribute zero points.
 
 ## Activity and workouts
 

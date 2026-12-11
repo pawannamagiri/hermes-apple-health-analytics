@@ -532,6 +532,67 @@ class ConduitTests(unittest.TestCase):
                     ctx, "overview", "sleep", "hourly", "hourly", "hourly", "hourly", "samples", "samples",
                 )
 
+    def test_vitals_metric_limits_daily_read_and_requires_vitals_access(self):
+        ctx = Conduit(device("vitals", "heart"))
+        denied = Conduit(device("heart"))
+        ctx.responses["daily"] = {
+            "units": {"wrist_temperature": "degC", "respiratory_rate": "count/min"},
+            "days": [
+                {"date": DAY.isoformat(), "wrist_temperature": {"avg": 35}, "respiratory_rate": {"avg": 15}},
+                {"date": (DAY - timedelta(days=1)).isoformat(), "wrist_temperature": {"avg": 34.5}},
+            ],
+        }
+        args = {"kind": "vitals", "metric": "wrist_temperature"}
+        with patch("health_analytics.mobile._now", return_value=NOW):
+            result = json.loads(health_analytics(ctx, args, session_id=SESSION))
+            unavailable = json.loads(health_analytics(denied, args, session_id=SESSION))
+
+        self.assert_actions(ctx, "overview", "daily", "overview")
+        self.assertEqual(ctx.calls[1][2], {
+            "action": "daily", "device": DEVICE_ID, "from": (DAY - timedelta(days=28)).isoformat(),
+            "to": DAY.isoformat(), "metrics": ["wrist_temperature"],
+        })
+        self.assertEqual(result["status"], "ok", result)
+        self.assertNotIn("respiratory_rate", result["data"])
+        wrist = result["data"]["wrist_temperature"]
+        self.assertEqual((wrist["value"], wrist["unit"], wrist["prior_n"], wrist["median"]), (35, "degC", 1, None))
+        self.assert_actions(denied, "overview")
+        self.assertEqual((unavailable["status"], unavailable["code"], unavailable["data"]),
+                         ("unavailable", "no_health_access", None))
+
+    def test_recovery_vitals_extend_only_daily_metrics_without_changing_score(self):
+        ctx = Conduit(device("heart", "sleep", "vitals"))
+        ctx.responses["daily"] = {
+            "units": {HRV: "ms", "resting_heart_rate": "count/min",
+                      "respiratory_rate": "count/min", "wrist_temperature": "degC"},
+            "days": [
+                {"date": (DAY - timedelta(days=offset)).isoformat(), HRV: {"avg": 30},
+                 "resting_heart_rate": {"avg": 61 if offset else 60},
+                 "respiratory_rate": {"avg": 14 if offset else 16}, "wrist_temperature": {"avg": 35}}
+                for offset in range(15)
+            ],
+        }
+        ctx.responses["sleep"] = {"unit": "min", "nights": [{"night_ending": DAY.isoformat(), "asleep": 420}]}
+        args = {"kind": "recovery"}
+        with patch("health_analytics.mobile._now", return_value=NOW):
+            default = json.loads(health_analytics(ctx, args, session_id=SESSION))
+            self.assert_actions(ctx, "overview", "daily", "sleep", "overview")
+            expected_calls = ctx.calls[:]
+            self.assertEqual(expected_calls[1][2]["metrics"], [HRV, "resting_heart_rate"])
+            ctx.calls.clear()
+            result = json.loads(health_analytics(ctx, {**args, "include_vitals": True}, session_id=SESSION))
+
+        expected_calls[1][2]["metrics"].extend(["respiratory_rate", "wrist_temperature"])
+        self.assertEqual(ctx.calls, expected_calls)
+        self.assertEqual(default["status"], "ok", default)
+        self.assertEqual(result["status"], "ok", result)
+        baseline, data = default["data"], result["data"]
+        self.assertIsNotNone(baseline["score"])
+        self.assertNotIn("vitals", baseline)
+        self.assertEqual((data["score"], data["components"]), (baseline["score"], baseline["components"]))
+        respiratory_rate = data["vitals"]["respiratory_rate"]
+        self.assertEqual((respiratory_rate["delta"], respiratory_rate["prior_n"]), (2, 14))
+
     def test_recovery_uses_explicit_device_and_one_daily_read_plus_sleep(self):
         ctx = Conduit(device("heart", "sleep"), device("heart", id="another-device"))
         ctx.responses = {

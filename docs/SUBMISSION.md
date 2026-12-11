@@ -19,7 +19,7 @@ maintainer: OWNER
 tier: community
 category: tools
 requires_hermes: ">=0.23.6"
-version: "0.11.0"
+version: "0.12.0"
 docs_url: https://github.com/OWNER/hermes-health-analytics#readme
 platforms: []
 capabilities:

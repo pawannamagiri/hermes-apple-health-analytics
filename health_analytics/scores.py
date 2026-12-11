@@ -33,7 +33,9 @@ from datetime import date, timedelta
 from math import atan2, cos, fsum, hypot, inf, isclose, isfinite, log, remainder, sin, tanh, tau
 from statistics import mean, median, quantiles
 
+from .history import UNITS
 from .normalize import (
+    _SERIES,
     _SLEEP_FLOAT_TOLERANCE,
     _SLEEP_ROUNDING_HOURS,
     _SLEEP_STAGE_TOTAL_TOLERANCE,
@@ -102,6 +104,54 @@ def daily(kind: str, rows: Rows, day: date, target_hours: float | None = None) -
         if sleep["scoring_target"]["value"] == target_hours:
             rounded_sleep["scoring_target"]["value"] = target_hours
     return rounded
+
+
+def vitals(rows: Rows, day: date, metrics: tuple[str, ...]) -> dict:
+    """Compare requested daily means with their own prior daily observations."""
+    def valid_value(row, metric, maximum):
+        value = row.get(metric)
+        if type(value) in (int, float) and 0 < value <= maximum:
+            return value
+        return None
+
+    result = {
+        "kind": "vitals",
+        "score_weight": 0,
+        "method": "daily_mean_vs_prior_median",
+        "prior_window_days": PRIOR_DAYS,
+        "minimum_n": MIN_PRIOR,
+    }
+    current = rows.get(day, {})
+    history = [
+        rows.get(day - timedelta(days=offset), {})
+        for offset in range(1, min(PRIOR_DAYS + 1, day.toordinal()))
+    ]
+    for metric in metrics:
+        _, maximum, _ = _SERIES[metric]
+        value = valid_value(current, metric, maximum)
+        prior = [
+            sample for row in history
+            if (sample := valid_value(row, metric, maximum)) is not None
+        ]
+        prior_n = len(prior)
+        q1 = center = q3 = reason = None
+        if prior_n >= MIN_PRIOR:
+            q1, center, q3 = quantiles(prior, n=4, method="inclusive")
+        else:
+            reason = "insufficient_history"
+        if value is None:
+            reason = "missing_value"
+        result[metric] = {
+            "unit": UNITS[metric],
+            "value": value,
+            "prior_n": prior_n,
+            "median": center,
+            "q1": q1,
+            "q3": q3,
+            "delta": value - center if value is not None and center is not None else None,
+            "reason": reason,
+        }
+    return _round_output(result)
 
 
 def _round_output(value):

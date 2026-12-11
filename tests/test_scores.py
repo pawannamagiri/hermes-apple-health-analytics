@@ -3,7 +3,7 @@ import unittest
 from datetime import date, timedelta
 from math import exp, tanh
 
-from health_analytics.scores import daily
+from health_analytics.scores import daily, vitals
 
 
 DAY = date(2025, 1, 31)
@@ -11,6 +11,66 @@ DAY = date(2025, 1, 31)
 
 def ago(days):
     return DAY - timedelta(days=days)
+
+
+class VitalsTests(unittest.TestCase):
+    def test_uses_inclusive_quartiles_and_unrounded_delta_in_prior_window(self):
+        rows = {
+            ago(offset): {"respiratory_rate": rate, "wrist_temperature": 36.12346}
+            for offset, rate in zip((*range(1, 14), 28), range(10, 24))
+        }
+        rows[ago(29)] = rows[ago(-1)] = {"respiratory_rate": 90, "wrist_temperature": 45}
+        rows[DAY] = {"respiratory_rate": 16, "wrist_temperature": 36.12354}
+
+        self.assertEqual(vitals(rows, DAY, ("respiratory_rate", "wrist_temperature")), {
+            "kind": "vitals",
+            "score_weight": 0,
+            "method": "daily_mean_vs_prior_median",
+            "prior_window_days": 28,
+            "minimum_n": 14,
+            "respiratory_rate": {
+                "unit": "breaths/min", "value": 16, "prior_n": 14, "median": 16.5,
+                "q1": 13.25, "q3": 19.75, "delta": -0.5, "reason": None,
+            },
+            "wrist_temperature": {
+                "unit": "degC", "value": 36.1235, "prior_n": 14, "median": 36.1235,
+                "q1": 36.1235, "q3": 36.1235, "delta": 0.0001, "reason": None,
+            },
+        })
+
+    def test_reports_missing_value_and_insufficient_history_per_metric(self):
+        rows = {
+            ago(offset): {"respiratory_rate": 15, "wrist_temperature": 36}
+            for offset in range(1, 14)
+        }
+        rows[ago(14)] = {"respiratory_rate": 15}
+        rows[DAY] = {"wrist_temperature": 50}
+
+        result = vitals(rows, DAY, ("respiratory_rate", "wrist_temperature"))
+        self.assertEqual(result["respiratory_rate"], {
+            "unit": "breaths/min", "value": None, "prior_n": 14, "median": 15,
+            "q1": 15, "q3": 15, "delta": None, "reason": "missing_value",
+        })
+        self.assertEqual(result["wrist_temperature"], {
+            "unit": "degC", "value": 50, "prior_n": 13, "median": None,
+            "q1": None, "q3": None, "delta": None, "reason": "insufficient_history",
+        })
+
+    def test_excludes_invalid_current_and_prior_values(self):
+        for metric, unit, maximum in (
+            ("respiratory_rate", "breaths/min", 100), ("wrist_temperature", "degC", 50),
+        ):
+            for invalid in (None, True, "15", 0, -1, maximum + 0.00001, float("nan"), float("inf")):
+                with self.subTest(metric=metric, invalid=invalid):
+                    rows = {DAY: {metric: invalid}, ago(1): {metric: invalid}, ago(2): {metric: maximum}}
+                    result = vitals(rows, DAY, (metric,))
+                    self.assertEqual(result[metric], {
+                        "unit": unit, "value": None, "prior_n": 1, "median": None,
+                        "q1": None, "q3": None, "delta": None, "reason": "missing_value",
+                    })
+                    self.assertEqual(set(result) - {metric}, {
+                        "kind", "score_weight", "method", "prior_window_days", "minimum_n",
+                    })
 
 
 class DailyScoresTests(unittest.TestCase):

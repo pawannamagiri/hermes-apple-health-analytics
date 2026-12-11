@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "0.11.0"
+ALGORITHM_VERSION = "0.12.0"
 DAY = timedelta(days=1)
 HOUR = timedelta(hours=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
@@ -18,9 +18,11 @@ TREND_METRICS = (
     "sleep", "exercise_minutes", "active_energy", "steps", "heart_rate_variability",
     "resting_heart_rate", "respiratory_rate", "vo2_max", "wrist_temperature",
 )
+VITALS_METRICS = ("respiratory_rate", "wrist_temperature")
 KIND_METRICS = {
     "sleep": ("sleep",),
     "recovery": ("sleep", "heart_rate_variability", "resting_heart_rate"),
+    "vitals": VITALS_METRICS,
     "heart_rate_dip": ("sleep", "heart_rate"),
     "overnight": ("sleep", "heart_rate", "heart_rate_variability"),
     "strain": ("exercise_minutes", "active_energy"),
@@ -46,6 +48,7 @@ TOOL_SCHEMA = {
         "It requires shared sleep and heart rate. "
         "Use overnight for sleep-window heart rate and SDNN heart rate variability. "
         "Mobile covers the requested wake date only. "
+        "Use vitals for daily respiratory rate and wrist temperature relative to the prior 28 days. "
         "For a pending Mobile result, retry with its request_id "
         "and the same resolved date, timezone and options. "
         "If the result reports time_zone_mismatch, start a new request with the phone's time zone."
@@ -59,8 +62,18 @@ TOOL_SCHEMA = {
             "date": {"type": "string", "format": "date", "description": "Inclusive date. Mobile defaults to today, or yesterday for trend and patterns."},
             "timezone": {"type": "string", "description": "IANA time zone. Mobile defaults to server local time."},
             "days": {"type": "integer", "minimum": 7, "maximum": 90, "description": "Trend and patterns only. Defaults to 28."},
-            "metric": {"type": "string", "enum": list(TREND_METRICS), "description": "Required for trend."},
+            "metric": {
+                "type": "string", "enum": list(TREND_METRICS),
+                "description": "Required for trend. For vitals, omit for both metrics or choose respiratory_rate or wrist_temperature.",
+            },
             "series": {"type": "boolean", "description": "Include daily points for trend."},
+            "include_vitals": {
+                "type": "boolean",
+                "description": (
+                    "Recovery only. Off unless requested. Set to true to include respiratory rate "
+                    "and wrist temperature as context with zero weight in the recovery score."
+                ),
+            },
             "use_hrv_samples": {
                 "type": "boolean",
                 "description": "Overnight with Conduit only. Set to true to read detailed SDNN samples only if the user explicitly requests it.",
@@ -147,7 +160,12 @@ def _validate(args):
     if kind == "trend":
         if args.get("metric") not in TREND_METRICS or type(args.get("series", False)) is not bool:
             raise AnalyticsError("invalid_arguments")
+    elif kind == "vitals":
+        if "series" in args or ("metric" in args and args["metric"] not in VITALS_METRICS):
+            raise AnalyticsError("invalid_arguments")
     elif {"metric", "series"} & args.keys():
+        raise AnalyticsError("invalid_arguments")
+    if "include_vitals" in args and (kind != "recovery" or type(args["include_vitals"]) is not bool):
         raise AnalyticsError("invalid_arguments")
     if "use_hrv_samples" in args and (kind != "overnight" or type(args["use_hrv_samples"]) is not bool):
         raise AnalyticsError("invalid_arguments")
@@ -339,8 +357,10 @@ def _result_payload(receipt, start, end, received_at, zone, interval):
 
 def _wanted_metrics(args):
     kind = args["kind"]
-    if kind == "trend":
+    if kind == "trend" or (kind == "vitals" and "metric" in args):
         return (args["metric"],)
+    if args.get("include_vitals"):
+        return (*KIND_METRICS[kind], *VITALS_METRICS)
     if "max_hr_bpm" in args or args.get("use_profile_peak"):
         return (*KIND_METRICS[kind], "resting_heart_rate", "workouts")
     return KIND_METRICS[kind]
@@ -435,11 +455,13 @@ def _mobile_overnight(payload, metrics, start, day, zone, cutoff):
 
 
 def _daily_analytics(args, rows, day, *, sessions=None, complete=False):
-    from .scores import daily
+    from . import scores
 
     kind = args["kind"]
+    if kind == "vitals":
+        return scores.vitals(rows, day, _wanted_metrics(args))
     goal = args.get("sleep_goal_hours")
-    data = daily(kind, rows, day, target_hours=args.get("target_hours", goal))
+    data = scores.daily(kind, rows, day, target_hours=args.get("target_hours", goal))
     if goal is not None:
         target = data["target"] if kind == "sleep" else data["components"]["sleep"]["target"]
         target["source"] = "profile"
@@ -457,6 +479,8 @@ def _daily_analytics(args, rows, day, *, sessions=None, complete=False):
         else:
             load["reference"]["max_hr_source"] = "explicit_max_hr"
         data["cardio_load"] = load
+    if args.get("include_vitals"):
+        data["vitals"] = scores.vitals(rows, day, VITALS_METRICS)
     return data
 
 
