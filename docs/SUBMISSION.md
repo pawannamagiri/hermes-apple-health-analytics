@@ -19,7 +19,7 @@ maintainer: OWNER
 tier: community
 category: tools
 requires_hermes: ">=0.23.6"
-version: "0.2.1"
+version: "0.3.0"
 docs_url: https://github.com/OWNER/hermes-health-analytics#readme
 platforms: []
 capabilities:
@@ -33,4 +33,4 @@ capabilities:
 
 Hermes Health Analytics is a headless community plugin. It registers one tool and one bundled skill. It calculates deterministic, nonclinical estimates in memory. By default it reads the active profile's device permissions, requests relevant shared health categories and can retrieve a pending request through Hermes Mobile. A profile may explicitly select the Conduit tool instead. That path reads the device overview and selected daily, sleep or workout summaries from the existing Conduit sync. Each connector has independent consent and storage. The plugin never combines sources or writes Health records.
 
-The connector may send a wake request to its configured relay and keep its own request and result records. The analytics tool returns sensitive measurements, estimates and metadata to the Hermes session, where the model provider, history, logging and delivery settings apply. The plugin adds no network clients, persistence, credentials, shell commands, telemetry, background jobs, self-updates, UI or Python dependencies. The formulas are independent and have no clinical or WHOOP-equivalence validation.
+The connector may send a wake request to its configured relay and keep its own request and result records. The analytics tool returns sensitive measurements, estimates and metadata to the Hermes session, where the model provider, history, logging and delivery settings apply. An optional user-entered heart rate peak stays in the profile's plain-text Hermes settings and appears in results when selected. The plugin adds no network clients, data store, credentials, shell commands, telemetry, background jobs, self-updates, UI or Python dependencies. The formulas are independent and have no clinical or WHOOP-equivalence validation.

@@ -31,6 +31,7 @@ class Conduit:
         self.overview = {"ok": True, "devices": list(devices)}
         self.calls = []
         self.responses = {}
+        self.settings = {"source": "conduit"}
         self.child = False
         self.origin = ""
         self.enabled = True
@@ -40,7 +41,7 @@ class Conduit:
         return plugin == "conduit_push" and self.enabled
 
     def get_config(self, key, default=None):
-        return "conduit" if key == "source" else default
+        return self.settings.get(key, default)
 
     def in_delegated_child(self, *, include_subprocesses):
         assert include_subprocesses is True
@@ -179,7 +180,39 @@ class ConduitTests(unittest.TestCase):
         load = result["data"]["cardio_load"]
         self.assertEqual(load["method"], "banister_female")
         self.assertEqual(load["total"], round(15 * 0.86 * exp(1.67 / 2), 4))
+        self.assertEqual(load["reference"]["max_hr_source"], "explicit_max_hr")
+        self.assertNotIn("observed_peak_proxy", load["flags"])
         self.assertEqual(load["comparison_7d_vs_prior_21d"]["prior_21d"]["session_n"], 1)
+
+        explicit_calls = ctx.calls[:]
+        ctx.calls.clear()
+        ctx.settings["observed_peak_hr_bpm"] = 180
+        args = {"kind": "strain", "use_profile_peak": True}
+        with patch("health_analytics.mobile._now", return_value=NOW):
+            raw = health_analytics(ctx, args, session_id=SESSION)
+        self.assertEqual(args, {"kind": "strain", "use_profile_peak": True})
+        self.assertEqual(ctx.calls, explicit_calls)
+        for private in (DEVICE_ID, DEVICE_NAME, "private source"):
+            self.assertNotIn(private, raw)
+        result = json.loads(raw)
+        self.assertEqual(result["status"], "ok", result)
+        load = result["data"]["cardio_load"]
+        self.assertEqual(load["method"], "hrr_minutes")
+        self.assertEqual(load["total"], 16.25)
+        self.assertEqual(load["reference"]["max_hr_bpm"], 180)
+        self.assertEqual(load["reference"]["max_hr_source"], "profile_observed_peak")
+        self.assertEqual(load["flags"], ["observed_peak_proxy"])
+
+    def test_profile_peak_requires_a_live_session_before_reading_config(self):
+        ctx = Conduit(device("heart", "workouts"))
+        args = {"kind": "strain", "use_profile_peak": True}
+        with patch.object(ctx, "get_config", wraps=ctx.get_config) as config:
+            result = json.loads(health_analytics(ctx, args))
+            self.assertEqual(result["code"], "conduit_session_required")
+            config.assert_called_once_with("source", "mobile")
+        result = json.loads(health_analytics(ctx, args, session_id=SESSION))
+        self.assertEqual((result["status"], result["code"]), ("unavailable", "profile_peak_unavailable"))
+        self.assert_actions(ctx)
 
     def test_strain_cardio_load_flags_incomplete_workout_responses(self):
         for response, reason, flag in (
@@ -199,7 +232,10 @@ class ConduitTests(unittest.TestCase):
     def test_conduit_strain_validates_opt_in_before_dispatch_and_rechecks_access(self):
         ctx = Conduit(device("activity", "workouts"))
         with patch("health_analytics.mobile._now", return_value=NOW):
-            for options in ({"max_hr_bpm": True}, {"trimp_curve": "banister_female"}):
+            for options in (
+                {"max_hr_bpm": True}, {"trimp_curve": "banister_female"},
+                {"use_profile_peak": True, "max_hr_bpm": 190}, {"use_profile_peak": "true"},
+            ):
                 result = json.loads(health_analytics(ctx, {"kind": "strain", **options}, session_id=SESSION))
                 self.assertEqual(result["code"], "invalid_arguments")
         self.assert_actions(ctx)

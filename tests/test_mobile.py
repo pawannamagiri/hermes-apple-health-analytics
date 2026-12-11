@@ -162,7 +162,10 @@ class MobileTests(unittest.TestCase):
         args = {"kind": "workouts"}
         self.assertEqual(json.loads(handler({**args, "source": "conduit"}))["code"], "invalid_arguments")
         ctx.settings["source"] = "conduit"
-        self.assertEqual(json.loads(handler(args))["code"], "source_changed")
+        with patch.object(ctx, "get_config", wraps=ctx.get_config) as config:
+            result = json.loads(handler({"kind": "strain", "use_profile_peak": True}))
+        self.assertEqual(result["code"], "source_changed")
+        config.assert_called_once_with("source", "mobile")
         ctx.settings["source"] = "unknown"
         self.assertFalse(entry["check_fn"]())
         self.assertEqual(json.loads(handler(args))["code"], "invalid_source")
@@ -372,19 +375,26 @@ class MobileTests(unittest.TestCase):
             }],
         }
         ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
+        ctx.settings["observed_peak_hr_bpm"] = 180
 
-        default = self.run_tool(ctx, kind="strain", timezone="UTC")
-        self.assertEqual(ctx.saved_query["metrics"], volume)
+        with patch.object(ctx, "get_config", wraps=ctx.get_config) as config:
+            default = self.run_tool(ctx, kind="strain", timezone="UTC")
+            self.assertEqual(ctx.saved_query["metrics"], volume)
+            disabled = self.run_tool(ctx, kind="strain", timezone="UTC", use_profile_peak=False)
+            self.assertEqual(ctx.saved_query["metrics"], volume)
+            self.assertEqual(default, disabled)
+            ctx.calls.clear()
+            opted_in = self.run_tool(ctx, kind="strain", timezone="UTC", max_hr_bpm=190)
+        self.assertEqual([call.args[0] for call in config.call_args_list], ["source"] * 3)
         self.assertEqual(default["data"]["score"], 100)
         self.assertNotIn("cardio_load", default["data"])
 
-        opted_in = self.run_tool(ctx, kind="strain", timezone="UTC", max_hr_bpm=190)
         self.assertEqual(ctx.saved_query, {
             "metrics": [*volume, *cardio], "interval": "day",
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.2.1")
+        self.assertEqual(opted_in["algorithm_version"], "0.3.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])
@@ -392,6 +402,20 @@ class MobileTests(unittest.TestCase):
         self.assertEqual(opted_in["data"], default["data"])
         self.assertEqual((load["method"], load["total"]), ("hrr_minutes", 15))
         self.assertEqual(load["reference"]["resting_heart_rate_bpm"], 60)
+        self.assertEqual(load["reference"]["max_hr_bpm"], 190)
+        self.assertEqual(load["reference"]["max_hr_source"], "explicit_max_hr")
+        self.assertNotIn("observed_peak_proxy", load["flags"])
+
+        explicit_calls = ctx.calls[:]
+        ctx.calls.clear()
+        profile = self.run_tool(ctx, kind="strain", timezone="UTC", use_profile_peak=True, trimp_curve="banister_male")
+        self.assertEqual(ctx.calls, explicit_calls)
+        self.assertEqual(profile["status"], "ok", profile)
+        load = profile["data"]["cardio_load"]
+        self.assertEqual(load["method"], "banister_male")
+        self.assertEqual(load["reference"]["max_hr_bpm"], 180)
+        self.assertEqual(load["reference"]["max_hr_source"], "profile_observed_peak")
+        self.assertEqual(load["flags"], ["observed_peak_proxy"])
 
     def test_strain_cardio_load_ignores_ungranted_workouts(self):
         ctx = Connector(device(["resting_heart_rate"]))
@@ -403,6 +427,28 @@ class MobileTests(unittest.TestCase):
         self.assertEqual(result["quality_flags"], [])
         self.assertIsNone(result["data"]["score"])
         self.assertEqual(result["data"]["cardio_load"]["reason"], "workouts_unknown")
+
+    def test_profile_peak_is_isolated_and_requires_valid_config_before_dispatch(self):
+        first, second = (Connector(device(["resting_heart_rate"])) for _ in range(2))
+        args = {"kind": "strain", "timezone": "UTC", "use_profile_peak": True}
+        for ctx, maximum in ((first, 60), (second, 250), (first, 175)):
+            ctx.settings["observed_peak_hr_bpm"] = maximum
+            result = self.run_tool(ctx, **args)
+            self.assertEqual(ctx.saved_query["metrics"], ["resting_heart_rate"])
+            load = result["data"]["cardio_load"]
+            self.assertEqual(load["reference"]["max_hr_bpm"], maximum)
+            self.assertIn("workouts_unknown", load["flags"])
+
+        second.calls.clear()
+        del second.settings["observed_peak_hr_bpm"]
+        result = self.run_tool(second, **args)
+        self.assertEqual((result["status"], result["code"], result["data"]), ("unavailable", "profile_peak_unavailable", None))
+        for maximum in (True, 190.0, "190", None, 59, 251, "private-error"):
+            with self.subTest(maximum=maximum):
+                second.settings["observed_peak_hr_bpm"] = maximum
+                result = self.run_tool(second, **args)
+                self.assertEqual((result["status"], result["code"], result["data"]), ("error", "invalid_profile_peak", None))
+        self.assertEqual(second.calls, [])
 
     def test_strain_cardio_load_limits_workouts_to_verified_cutoff(self):
         ctx = Connector(device(["workouts"]))
@@ -433,13 +479,20 @@ class MobileTests(unittest.TestCase):
             {"kind": "recovery", "max_hr_bpm": 190}, {"kind": "strain", "trimp_curve": "banister_male"},
             *({"kind": "strain", "max_hr_bpm": maximum} for maximum in (True, 190.0, "190", None, 59, 251)),
             *({"kind": "strain", "max_hr_bpm": 190, "trimp_curve": curve} for curve in (True, None, [], "automatic")),
+            {"kind": "recovery", "use_profile_peak": True}, {"kind": "workouts", "use_profile_peak": False},
+            {"kind": "strain", "use_profile_peak": True, "max_hr_bpm": 190},
+            {"kind": "strain", "use_profile_peak": True, "trimp_curve": "automatic"},
+            {"kind": "strain", "use_profile_peak": False, "trimp_curve": "banister_male"},
+            *({"kind": "strain", "use_profile_peak": opt_in} for opt_in in (1, "true", None)),
             {"kind": "workouts", "date": "20260309"}, {"kind": "workouts", "timezone": "Unknown/Zone"},
             {"kind": "workouts", "request_id": "private-error"}, {"kind": "workouts", "unknown": "private-error"},
         )
         ctx = Connector(device(["workouts"]))
-        for args in invalid:
-            with self.subTest(args=args):
-                self.assertEqual(self.run_tool(ctx, **args)["code"], "invalid_arguments")
+        with patch.object(ctx, "get_config", wraps=ctx.get_config) as config:
+            for args in invalid:
+                with self.subTest(args=args):
+                    self.assertEqual(self.run_tool(ctx, **args)["code"], "invalid_arguments")
+        self.assertEqual([call.args[0] for call in config.call_args_list], ["source"] * len(invalid))
         self.assertEqual(ctx.calls, [])
 
     def test_dispatch_errors_remain_machine_codes(self):

@@ -50,7 +50,7 @@ Conduit requires a main conversation with a session ID. The plugin refuses deleg
 |---|---|---|
 | `sleep` | Sleep | Sleep score, target, stage durations when available, night timing consistency and seven-night gross shortfall |
 | `recovery` | Resting heart rate, HRV, sleep | Relative autonomic score, signal weights, baselines, differences and sleep context |
-| `strain` | Exercise minutes, active energy. With `max_hr_bpm`, also workouts and resting heart rate | Personal activity-volume rank, optional cardiovascular load by workout and a 7 vs 21 day comparison |
+| `strain` | Exercise minutes, active energy. A request using `max_hr_bpm` or `use_profile_peak: true` also reads workouts and resting heart rate | Personal activity-volume rank, optional cardiovascular load by workout and a 7 vs 21 day comparison |
 | `workouts` | Workouts | Sessions starting that day, duration, mean/peak HR and effort × minutes when available |
 | `trend` | One metric | Distribution, coverage and change between first and last thirds, optional observed daily points |
 | `patterns` | Sleep, exercise minutes | Weekend vs weekday sleep, duration variability and associations with the next sleep duration and efficiency |
@@ -77,10 +77,10 @@ Each of these examples is a separate tool request.
 
 ### Estimate cardiovascular training load
 
-For a user who knows their personal maximum heart rate, supply it on a strain request. The number below is synthetic. Use a maximum from a reliable assessment, never a peak from one workout or an age formula. Without a known maximum, omit this parameter and the plugin will read only activity volume.
+Supply a personal maximum heart rate from a reliable assessment on a strain request. The number below is synthetic. A plain `{"kind":"strain"}` request reads activity volume alone.
 
 ```json
-{"kind":"strain","date":"2026-01-31","max_hr_bpm":190}
+{"kind":"strain","date":"2026-01-31","max_hr_bpm":185}
 ```
 
 The usual 0–100 activity percentile stays in `data.score`. The separate `data.cardio_load` estimate uses recorded workouts and the median resting heart rate from at least 14 of the prior 28 days. It reports each session on the selected date and compares the last seven days with the preceding three weeks on a per-week basis. The calculation uses workout summaries on either connector. It needs no detailed readings or Conduit update.
@@ -89,11 +89,27 @@ The usual 0–100 activity percentile stays in `data.score`. The separate `data.
 - For a Banister training impulse estimate in arbitrary units, also specify `trimp_curve` as `banister_male` or `banister_female`. These select two published coefficient sets. Choose a curve explicitly and keep it consistent across comparisons. The plugin never infers one.
 - A missing or unreliable input can leave a session or group total null. Check the coverage and quality flags. Compare like units and references. Workout averages cannot establish time spent in heart rate zones or the muscular load of lifting.
 
+### Use an observed peak as a provisional reference
+
+If you only have a workout peak, you can choose to use it for a provisional estimate. In a private profile, run `hermes plugins config hermes-health-analytics` and set `observed_peak_hr_bpm` to the observed whole number in bpm (60–250). There is no default. To use it, ask Hermes for cardiovascular load using your saved peak.
+
+```json
+{"kind":"strain","use_profile_peak":true}
+```
+
+The result marks `data.cardio_load.reference.max_hr_source` as `profile_observed_peak` and includes `observed_peak_proxy` in `data.cardio_load.flags`. A workout peak may differ from your physiological maximum. For a single calculation with a known maximum, pass `max_hr_bpm` alone. This yields `explicit_max_hr` and leaves the profile unchanged. Supplying a maximum while requesting the saved peak is an error.
+
+If you request a saved peak and none is configured, the tool returns `profile_peak_unavailable`. A configured value outside the integer range gives `invalid_profile_peak`. Neither case sends a health request. When resuming a pending Mobile call, the calculation uses the current setting.
+
+Hermes stores the optional peak in plain text under `plugins.entries.hermes-health-analytics.settings` in the profile's `config.yaml`. The calculation returns the reference in its JSON, which can reach the model and session history. Use a single-person profile. Remove the `observed_peak_hr_bpm` key to clear the saved value. Disabling the plugin leaves settings intact.
+
+### Read the cardiovascular load fields
+
 Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart rate reading and `items` holds the selected day's session estimates. Each `hrr_fraction` is a fraction from 0 to 1. The day's `total` and each session's `load` use the top-level `unit`. In `comparison_7d_vs_prior_21d`, each window reports `session_n`, `scored_n`, `total` in the same units and `per_week` in weekly units. Compare the `per_week` values using `delta`. The 21-day total covers three weeks.
 
 ## Read the contract
 
-Schema version 1 and algorithm version 0.2.1 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 0.3.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
 
 - `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
 - `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.

@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "0.2.1"
+ALGORITHM_VERSION = "0.3.0"
 DAY = timedelta(days=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
 OBSERVATION_CLOCK_SKEW = timedelta(minutes=5)
@@ -59,9 +59,13 @@ TOOL_SCHEMA = {
                 "type": "integer", "minimum": 60, "maximum": 250,
                 "description": "Strain only. Opt in to cardio load using the user's explicitly supplied personal maximum heart rate in bpm. Never guess.",
             },
+            "use_profile_peak": {
+                "type": "boolean",
+                "description": "Strain only. Set to true to use this profile's configured observed peak heart rate as a provisional maximum for cardio load. Omit max_hr_bpm.",
+            },
             "trimp_curve": {
                 "type": "string", "enum": list(TRIMP_CURVES),
-                "description": "Optional Banister TRIMP curve for strain with max_hr_bpm. Use only when explicitly selected.",
+                "description": "Optional Banister TRIMP curve for strain with max_hr_bpm or use_profile_peak set to true. Use only when explicitly selected.",
             },
             "device_id": {"type": "string", "minLength": 1, "maxLength": 128},
             "request_id": {"type": "string", "description": "Pending Mobile request UUID from health_analytics."},
@@ -108,6 +112,10 @@ def _midnight(day, zone):
     return midnight.astimezone(UTC)
 
 
+def _valid_max_hr(value):
+    return type(value) is int and 60 <= value <= 250
+
+
 def _validate(args):
     properties = TOOL_SCHEMA["parameters"]["properties"]
     if not isinstance(args, dict) or args.keys() - properties.keys():
@@ -128,11 +136,15 @@ def _validate(args):
         target = args["target_hours"]
         if kind not in {"sleep", "recovery"} or type(target) not in (int, float) or not 4 <= target <= 12:
             raise AnalyticsError("invalid_arguments")
-    if "max_hr_bpm" in args:
-        maximum = args["max_hr_bpm"]
-        if kind != "strain" or type(maximum) is not int or not 60 <= maximum <= 250:
-            raise AnalyticsError("invalid_arguments")
-    if "trimp_curve" in args and ("max_hr_bpm" not in args or args["trimp_curve"] not in TRIMP_CURVES):
+    use_profile_peak = args.get("use_profile_peak", False)
+    if "use_profile_peak" in args and (kind != "strain" or type(use_profile_peak) is not bool):
+        raise AnalyticsError("invalid_arguments")
+    has_max_hr = "max_hr_bpm" in args
+    if has_max_hr and (kind != "strain" or use_profile_peak or not _valid_max_hr(args["max_hr_bpm"])):
+        raise AnalyticsError("invalid_arguments")
+    if "trimp_curve" in args and (
+        not (has_max_hr or use_profile_peak) or args["trimp_curve"] not in TRIMP_CURVES
+    ):
         raise AnalyticsError("invalid_arguments")
     if "device_id" in args:
         device = args["device_id"]
@@ -158,6 +170,16 @@ def _validate(args):
     except (TypeError, ValueError, ZoneInfoNotFoundError):
         raise AnalyticsError("invalid_arguments") from None
     return zone, day, request_id
+
+
+def _with_profile_peak(ctx, args):
+    missing = object()
+    maximum = ctx.get_config("observed_peak_hr_bpm", missing)
+    if maximum is missing:
+        raise AnalyticsError("profile_peak_unavailable", "unavailable")
+    if not _valid_max_hr(maximum):
+        raise AnalyticsError("invalid_profile_peak")
+    return {**args, "max_hr_bpm": maximum}
 
 
 def _dispatch(ctx, name, args):
@@ -286,7 +308,7 @@ def _wanted_metrics(args):
     kind = args["kind"]
     if kind == "trend":
         return (args["metric"],)
-    if "max_hr_bpm" in args:
+    if "max_hr_bpm" in args or args.get("use_profile_peak"):
         return (*KIND_METRICS[kind], "resting_heart_rate", "workouts")
     return KIND_METRICS[kind]
 
@@ -298,9 +320,15 @@ def _daily_analytics(args, rows, day, *, sessions=None, complete=False):
     if "max_hr_bpm" in args:
         from .load import cardio_load
 
-        data["cardio_load"] = cardio_load(
+        load = cardio_load(
             rows, sessions, day, args["max_hr_bpm"], args.get("trimp_curve"), complete=complete,
         )
+        if args.get("use_profile_peak"):
+            load["reference"]["max_hr_source"] = "profile_observed_peak"
+            load["flags"].append("observed_peak_proxy")
+        else:
+            load["reference"]["max_hr_source"] = "explicit_max_hr"
+        data["cardio_load"] = load
     return data
 
 
@@ -347,6 +375,12 @@ def _apply(ctx, args, envelope, source, session_id):
             raise AnalyticsError("invalid_arguments")
         from .conduit import apply_conduit
 
+        if args.get("use_profile_peak"):
+            from .conduit import _authorize
+
+            # Profile config requires the same live session as the Conduit query.
+            _authorize(ctx, session_id)
+            args = _with_profile_peak(ctx, args)
         apply_conduit(ctx, args, envelope, zone, day, now, session_id)
         return
 
@@ -368,6 +402,8 @@ def _apply(ctx, args, envelope, source, session_id):
     cutoff = min(now.replace(microsecond=0), next_midnight)
     if day_start >= next_midnight:
         raise AnalyticsError("invalid_date")
+    if args.get("use_profile_peak"):
+        args = _with_profile_peak(ctx, args)
 
     date_range = {
         "start_date": first.isoformat(),

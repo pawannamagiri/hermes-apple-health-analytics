@@ -1,6 +1,6 @@
 manifest_version: 2
 name: hermes-health-analytics
-version: "0.2.1"
+version: "0.3.0"
 kind: standalone
 description: On-demand analytics for Apple Health data shared with Hermes through Mobile or Conduit.
 requires_hermes: ">=0.23.6"
@@ -15,5 +15,10 @@ config_schema:
     description: >-
       Health data source for this profile. Use mobile for Hermes Mobile (the default)
       or conduit for Conduit. Reload the plugin after changing the source.
+  observed_peak_hr_bpm:
+    type: int
+    description: >-
+      Observed peak heart rate in bpm for this profile, from 60 to 250.
+      Used as a provisional maximum only when strain opts in with use_profile_peak.
 provides_tools:
   - health_analytics

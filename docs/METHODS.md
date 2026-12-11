@@ -1,4 +1,4 @@
-# Methods and limitations · algorithm 0.2.1
+# Methods and limitations · algorithm 0.3.0
 
 These are descriptive estimates for adults. All weights, stability floors, fallback values, windows and coverage thresholds below are engineering decisions. The references support the choice of signals or describe their limitations. They do not validate this score scale. No diagnostic thresholds, population percentiles, medication guidance or training prescriptions are implied.
 
@@ -74,7 +74,9 @@ Workout effort uses available 1–10 effort and duration in minutes. Their produ
 
 ### Optional cardiovascular load from recorded workouts
 
-With an explicit personal maximum heart rate M, a strain query also reads workouts and resting heart rate. The activity percentile keeps the same definition. Use a reliable maximum appropriate to the exercise. The tool accepts 60–250 bpm as a technical range. A session peak is only a consistency check. The tool never derives M from peaks or age.
+With a heart rate reference M, a strain query also reads workouts and resting heart rate. The activity percentile keeps the same definition. Prefer a reliable maximum appropriate to the exercise. The tool accepts 60–250 bpm as a technical range. It never estimates M from age or selects the largest peak in the data.
+
+An explicit `max_hr_bpm` supplies M for one call. Alternatively, `use_profile_peak: true` selects a user-configured observed peak as a proxy for M. This is a provisional calculation. A peak from one workout cannot establish a physiological maximum. For fixed H and R below M, a lower M increases the reserve fraction and load. To reproduce a result, keep the returned reference value, source and curve consistent. The profile setting is read afresh on a resumed request.
 
 For target date D, set R to the median of at least 14 valid daily resting heart rates from D−28 through D−1. Use this one reference for the whole comparison, so equal workouts receive equal estimates. This retrospective calculation can differ from a score computed on an earlier day with a different reference. The [published protocol](https://journals.physiology.org/doi/full/10.1152/japplphysiol.00482.2003) measured resting heart rate lying down before rising and maximum heart rate during a maximal exercise test. Using a median of device estimates such as [Apple's background measurements](https://support.apple.com/en-us/105002) is an adaptation.
 
