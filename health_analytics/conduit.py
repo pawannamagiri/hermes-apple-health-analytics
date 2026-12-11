@@ -162,11 +162,21 @@ def _sleep_rows(response, query, rows, flags):
         return
     stages = ("core", "deep", "rem", "unspecified")
     for day, entry in nights:
-        hours = {}
-        for field in ("asleep", "in_bed", "awake", *stages):
-            minutes = _number(entry.get(field), flags, "invalid_sleep_value", maximum=1440)
-            hours[field] = minutes / 60 if minutes is not None else None
+        minutes = {
+            field: _number(entry.get(field), flags, "invalid_sleep_value", maximum=1440)
+            for field in ("asleep", "in_bed", "awake", *stages)
+        }
+        hours = {field: value / 60 if value is not None else None for field, value in minutes.items()}
         values = {"sleep": hours["asleep"], "in_bed": hours["in_bed"], "awake": hours["awake"]}
+        wake_count = _number(
+            entry.get("wake_count"), flags, "invalid_sleep_value", maximum=2**53 - 1,
+            allow_zero=not minutes["awake"],
+        )
+        if wake_count is not None:
+            if wake_count.is_integer():
+                values["awake_segments"] = int(wake_count)
+            else:
+                flags.add("invalid_sleep_value")
         if any(entry.get(stage) is not None and hours[stage] is None for stage in stages):
             flags.add("sleep_stages_inconsistent")
         else:

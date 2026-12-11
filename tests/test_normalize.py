@@ -158,6 +158,22 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(rows, {})
         self.assertEqual(flags, ["duplicate_sleep_date"])
 
+    def test_sleep_omits_awake_time_that_exceeds_elapsed_night(self):
+        night = {
+            "start": "2026-03-07T21:00:00-06:00", "end": "2026-03-08T06:00:00-05:00",
+            "asleep_hours": 7.5, "in_bed_hours": 8.25, "deep_hours": 1, "core_hours": 5, "rem_hours": 1.5,
+        }
+        row = {
+            "sleep": 7.5, "in_bed": 8.25, "deep": 1.0, "core": 5.0, "rem": 1.5,
+            "night_start_min": 1_260.0, "night_end_min": 360.0,
+        }
+        for awake, valid in ((2.0, False), (0.551, False), (0.55, True), (0.55 + 2e-15, True)):
+            with self.subTest(awake=awake):
+                payload = summary(sleep={"nights": [{**night, "awake_hours": awake}]})
+                rows, _, flags = normalize(payload, ["sleep"], FIRST, DAY, DEVICE_ZONE)
+                self.assertEqual(rows, {DAY: {**row, "awake": awake} if valid else row})
+                self.assertEqual(flags, [] if valid else ["invalid_sleep_value"])
+
     def test_sleep_stage_quality_preserves_total_without_false_zeroes(self):
         base = {"end": "2026-03-08T12:00:00Z", "asleep_hours": 6, "deep_hours": 0, "core_hours": 5, "rem_hours": 1}
         for has_stages, changes, expected, expected_flags in (

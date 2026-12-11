@@ -152,6 +152,44 @@ class ConduitTests(unittest.TestCase):
         self.assertIsNone(stages["deep"]["share_pct"])
         self.assertIsNone(stages["rem"]["share_pct"])
 
+    def test_sleep_only_reports_valid_conduit_wake_counts(self):
+        maximum = 2**53 - 1
+        cases = (
+            ({"awake": 30}, None, False),
+            ({"awake": 30, "wake_count": 4.0}, 4, False),
+            ({"awake": 0, "wake_count": 1}, 1, False),
+            ({"awake": 30, "wake_count": maximum}, maximum, False),
+            ({"awake": 0, "wake_count": 0}, 0, False),
+            ({"wake_count": 0}, 0, False),
+            ({"awake": 0, "wake_count": False}, None, True),
+            *(
+                ({"awake": 30, "wake_count": count}, None, True)
+                for count in (0, True, -1, 1.5, "4", float("nan"), float("inf"), maximum + 1)
+            ),
+        )
+        for fields, expected, invalid in cases:
+            with self.subTest(fields=fields):
+                ctx = Conduit(device("sleep", "heart", "activity"))
+                ctx.responses["sleep"] = {"unit": "min", "nights": [{
+                    "night_ending": DAY.isoformat(), "asleep": 450, "in_bed": 480, **fields,
+                }]}
+                result = self.apply(ctx, "sleep", target_hours=8)
+                self.assert_actions(ctx, "overview", "sleep", "overview")
+                self.assertEqual(ctx.calls[1][2], {
+                    "action": "sleep", "device": DEVICE_ID, "from": "2026-02-08", "to": "2026-03-08",
+                })
+                self.assertEqual("invalid_sleep_value" in result["quality_flags"], invalid)
+                data = result["data"]
+                self.assertEqual(data["components"]["sleep"]["value"], 7.5)
+                self.assertEqual(data["details"]["in_bed"], 8)
+                continuity = data["continuity"]
+                self.assertEqual(continuity["awake_minutes"]["value"], fields.get("awake"))
+                self.assertEqual(continuity["awake_segments"], {
+                    "value": expected, "prior_n": 0, "median": None, "delta": None,
+                })
+                if expected is not None:
+                    self.assertIs(type(continuity["awake_segments"]["value"]), int)
+
     def test_recovery_uses_explicit_device_and_one_daily_read_plus_sleep(self):
         ctx = Conduit(device("heart", "sleep"), device("heart", id="another-device"))
         ctx.responses = {

@@ -1,6 +1,6 @@
 ---
 name: analytics
-description: Use health_analytics for sleep scores, deep and REM sleep comparisons, sleep debt, next-night sleep scenarios, recovery, strain, cardiovascular training load, TRIMP, workout effort, Apple Health trends and exercise–sleep patterns.
+description: Use health_analytics for sleep scores, awake time, sleep continuity, deep and REM sleep comparisons, sleep debt, next-night sleep scenarios, recovery, strain, cardiovascular training load, TRIMP, workout effort, Apple Health trends and exercise–sleep patterns.
 ---
 
 Use this skill only for a user's own requested health analysis in a private context. The profile uses either the official Hermes Mobile connector (default) or explicitly selected Conduit summaries. Both require the relevant Health categories shared with that profile. Respect device and platform permissions. Never switch sources, inspect storage, request write access or route around an unavailable tool.
@@ -9,6 +9,7 @@ Call `health_analytics` directly. Choose one `kind` and the minimum scope.
 
 - `sleep` returns sleep ending on `date`, its score, timing consistency and target. For last night use the local wake date. `shortfall_7d` adds gross deficits across observed nights. `sleep_debt_7d` offsets deficits with above-target hours and floors the net at zero. Each night is compared with its own target. Net debt is null unless all seven consecutive nights ending on `date` have positive recorded sleep.
 - For deep or REM sleep, use `sleep`. Read `details` in hours and `stage_comparison` for shares and prior coverage. Use `delta_pp` in percentage points. The middle 50% covers personal observations only. Check the comparison status because window flags can refer to other nights. Stages carry zero score weight. Avoid grading stages, inferring restorative quality or turning missing stages into zeros.
+- For awakenings, use `sleep` and read `continuity`. Compare `awake_minutes`, `awake_segments` (Conduit only) and `efficiency_pct` with their own prior medians. Efficiency changes use percentage points. Describe recorded segments only. A single awakening can span multiple segments and zero can reflect missing tracking. Never infer individual lengths, counts above a duration threshold or wake after sleep onset. These comparisons add no score weight.
 - For a scored night, `target` is the base goal. `scoring_target` is the duration denominator. It adds one seventh of the preceding seven nights' net debt, capped at 12 hours total. Check `prior_n` and `reason`. Missing prior nights mean base-only scoring. A missing balance is unknown.
 - For tonight, check `next_night.wake_date` in today's sleep result. This scenario includes today's sleep and applies to the next wake date. Its total is null for gaps or totals over 12 hours. Never apply it to the night just measured. Describe these targets as estimates against a goal. Physiological sleep need remains unknown. Treat partial or stale syncs as provisional.
 - `recovery` compares daily HRV and resting heart rate with prior readings. The sleep target affects only the sleep context.

@@ -284,6 +284,28 @@ class MobileTests(unittest.TestCase):
                 self.assertEqual(scenario["base_target"], data["target"])
                 self.assertIsNone(scenario["value"])
 
+    def test_mobile_sleep_leaves_awake_segments_unavailable(self):
+        ctx = Connector(device(["sleep", "steps"]))
+        payload = {"sleep": {"nights": [{
+            "end": "2026-03-09T07:00:00Z", "asleep_hours": 7.5, "in_bed_hours": 8,
+            "awake_hours": 0.5, "wake_count": 4, "awake_segments": 4,
+        }]}}
+        ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
+        result = self.run_tool(ctx, kind="sleep", timezone="UTC", target_hours=8)
+
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(ctx.calls, [
+            ("mobile_devices", {}),
+            ("mobile_health_summary", {
+                "start": "2026-02-08T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
+                "metrics": ["sleep"], "interval": "day", "device_id": DEVICE,
+                "wait_seconds": 15, "notify_when_ready": False,
+            }),
+        ])
+        continuity = result["data"]["continuity"]
+        for metric, value in (("awake_minutes", 30), ("awake_segments", None), ("efficiency_pct", 93.75)):
+            self.assertEqual(continuity[metric], {"value": value, "prior_n": 0, "median": None, "delta": None})
+
     def test_invalid_sleep_goal_is_scoped_and_validated_before_dispatch(self):
         ctx = Connector(device(["sleep", "workouts"]))
         for goal in (True, "8", None, 3.99, 12.01, float("nan"), float("inf"), -float("inf")):
@@ -498,7 +520,7 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.7.0")
+        self.assertEqual(opted_in["algorithm_version"], "0.8.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])

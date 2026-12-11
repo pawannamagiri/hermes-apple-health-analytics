@@ -1,4 +1,4 @@
-# Methods and limitations · algorithm 0.7.0
+# Methods and limitations · algorithm 0.8.0
 
 These are descriptive estimates for adults. All weights, stability floors, fallback values, windows and coverage thresholds below are engineering decisions. The references support the choice of signals or describe their limitations. They do not validate this score scale. No diagnostic thresholds, population percentiles, medication guidance or training prescriptions are implied.
 
@@ -51,6 +51,16 @@ Let A be reported hours asleep. Use the request’s `target_hours` first, then t
 [Apple sleep categories](https://developer.apple.com/documentation/healthkit/hkcategoryvaluesleepanalysis) overlap with time in bed. Total asleep already includes any staged and unspecified sleep. Stage duration and wake time are descriptive. Missing in-bed time is common, and observed wake time alone can omit latency and terminal waking. No interruption counts, deep/REM targets or extra restorative credits are inferred. [Consumer tracker agreement with polysomnography varies by stage](https://pubmed.ncbi.nlm.nih.gov/33378539/).
 
 Only nights ending by the cutoff are eligible. Supplied intervals must be positive and no longer than 24 elapsed hours. An asleep duration exceeding that interval by more than 0.05 hours invalidates the night. The same rounding tolerance applies to the sum of stages plus unspecified sleep relative to total sleep. An inconsistent breakdown is suppressed independently of a credible total. Untracked stages stay unknown. Partial coverage can span several nights, so check the requested night's details as well as the window flags.
+
+### Sleep continuity
+
+Version 0.8.0 adds `continuity` to `sleep` using the existing nightly summaries. Each measure requires positive recorded sleep of at most 24 hours. For each measure separately, `prior_n` counts usable nights on D−28 through D−1. Return the current `value` even with sparse history. Return the `median` with at least 14 prior observations and `delta` as the current value minus that median when both exist. Unavailable values are null.
+
+* `awake_minutes` uses reported awake time. Exclude awake time when sleep plus awake time exceeds 24 hours by more than the three-minute rounding allowance. When Mobile supplies start and end times, apply the same check against actual elapsed time and flag impossible awake time as `invalid_sleep_value`. Subtracting sleep from time in bed would mix unclassified time and rounding with recorded awake time.
+* `awake_segments` uses Conduit's optional `wake_count`. [Conduit's nightly aggregation](https://github.com/kaishi00/hermes-conduit/blob/01ec3a0520315be9a3a7cf0823639ce67d5d9d34/Conduit/Health/HealthSyncBatch.swift#L289-L318) counts awake samples from the selected source and rounds their combined duration to minutes. Adjacent samples can belong to one awakening. A positive count can accompany zero rounded minutes. A zero count with positive awake time is inconsistent and the count is excluded. Mobile leaves this count unknown.
+* `efficiency_pct` repeats the score's sleep-to-bed ratio, with changes in percentage points. Conduit can substitute the full span of recorded segments for missing time in bed. [The denominator affects interpretation](https://pmc.ncbi.nlm.nih.gov/articles/PMC4751425/).
+
+These comparisons have limited precision. Recorded zeros enter the baseline, even though some sources may omit awake intervals. Night length, device selection and changes in tracking can affect the comparisons. The [National Sleep Foundation consensus](https://escholarship.org/uc/item/9xc5x5h2) considers awakenings longer than five minutes and wake time after sleep onset separately. Neither connector supplies the event boundaries needed to measure those outcomes here. Efficiency already contributes to the score, so the comparisons add no further penalty.
 
 ### Deep and REM comparisons
 

@@ -1,6 +1,6 @@
 manifest_version: 2
 name: hermes-health-analytics
-version: "0.7.0"
+version: "0.8.0"
 kind: standalone
 description: On-demand analytics for Apple Health data shared with Hermes through Mobile or Conduit.
 requires_hermes: ">=0.23.6"

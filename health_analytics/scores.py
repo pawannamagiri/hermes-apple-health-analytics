@@ -33,7 +33,11 @@ from datetime import date, timedelta
 from math import fsum, inf, isfinite, log, tanh
 from statistics import mean, median, quantiles
 
-from .normalize import _SLEEP_STAGE_TOTAL_TOLERANCE
+from .normalize import (
+    _SLEEP_FLOAT_TOLERANCE,
+    _SLEEP_ROUNDING_HOURS,
+    _SLEEP_STAGE_TOTAL_TOLERANCE,
+)
 
 
 Rows = dict[date, dict[str, float]]
@@ -200,21 +204,27 @@ def _sleep_scoring_target(rows, day, explicit, base):
     }
 
 
+def _sleep_efficiency(row, hours):
+    in_bed = _value(row, "in_bed")
+    if hours is not None and in_bed and hours <= in_bed:
+        return 100 * (hours / in_bed)
+    return None
+
+
 def _sleep_snapshot(rows, day, explicit):
     row = rows.get(day, {})
     hours = _value(row, "sleep")
-    in_bed = _value(row, "in_bed")
+    efficiency = _sleep_efficiency(row, hours)
     prior = _history(rows, day, "sleep")
     target = _sleep_target(prior, explicit)
     scoring_target = _sleep_scoring_target(rows, day, explicit, target["value"])
-    duration = efficiency = score = None
+    duration = score = None
     duration_weight = efficiency_weight = 0
     if hours is not None:
         duration = 100 * min(hours / scoring_target["value"], 1)
         score = duration
         duration_weight = 1
-        if in_bed and hours <= in_bed:
-            efficiency = 100 * (hours / in_bed)
+        if efficiency is not None:
             duration_weight, efficiency_weight = 0.85, 0.15
             score = duration_weight * duration + efficiency_weight * efficiency
 
@@ -236,6 +246,52 @@ def _sleep_snapshot(rows, day, explicit):
             },
         },
     }
+
+
+def _nightly_continuity(row, hours):
+    awake_minutes = awake_segments = efficiency = None
+    if hours is not None:
+        awake = _value(row, "awake")
+        if (
+            awake is not None and awake <= 24
+            and hours + awake <= 24 + _SLEEP_ROUNDING_HOURS + _SLEEP_FLOAT_TOLERANCE
+        ):
+            awake_minutes = awake * 60
+        awake_segments = row.get("awake_segments")
+        efficiency = _sleep_efficiency(row, hours)
+    return {
+        "awake_minutes": awake_minutes,
+        "awake_segments": awake_segments,
+        "efficiency_pct": efficiency,
+    }
+
+
+def _sleep_continuity(rows, day, row, hours):
+    current = _nightly_continuity(row, hours)
+    prior = {metric: [] for metric in current}
+    for offset in range(1, min(PRIOR_DAYS + 1, day.toordinal())):
+        night = rows.get(day - timedelta(days=offset), {})
+        for metric, value in _nightly_continuity(night, _value(night, "sleep")).items():
+            if value is not None:
+                prior[metric].append(value)
+
+    result = {
+        "method": "nightly_summary",
+        "extra_score_weight": 0,
+        "prior_window_days": PRIOR_DAYS,
+        "minimum_n": MIN_PRIOR,
+        "segment_durations_available": False,
+    }
+    for metric, value in current.items():
+        samples = prior[metric]
+        center = median(samples) if len(samples) >= MIN_PRIOR else None
+        result[metric] = {
+            "value": value,
+            "prior_n": len(samples),
+            "median": center,
+            "delta": value - center if value is not None and center is not None else None,
+        }
+    return result
 
 
 def _timing_consistency(rows, day):
@@ -328,6 +384,7 @@ def _sleep(rows, day, explicit):
     complete = debt is not None
 
     row = rows.get(day, {})
+    hours = result["components"]["sleep"]["value"]
     details = {key: _value(row, key) for key in ("in_bed", "awake")}
     details.update({stage: _stage_hours(row, stage) for stage in SLEEP_STAGES})
     missing = [key for key, data in result["components"].items() if data["missing"]]
@@ -335,7 +392,8 @@ def _sleep(rows, day, explicit):
     return {
         **result,
         "details": {"unit": "h", **details},
-        "stage_comparison": _stage_comparison(rows, day, row, result["components"]["sleep"]["value"]),
+        "continuity": _sleep_continuity(rows, day, row, hours),
+        "stage_comparison": _stage_comparison(rows, day, row, hours),
         "timing_consistency_14d": _timing_consistency(rows, day),
         "shortfall_7d": {
             "value": sum(max(gap, 0.0) for gap in gaps) if gaps else None,

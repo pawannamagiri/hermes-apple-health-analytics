@@ -269,6 +269,12 @@ def _normalize_sleep(
                 values[name] = hours
         values.update(_sleep_stages(night, values.get("sleep"), sleep.get("has_stages"), flags))
         if start is not None:
+            awake = values.get("awake")
+            elapsed_hours = (end - start).total_seconds() / 3600
+            maximum_hours = elapsed_hours + _SLEEP_ROUNDING_HOURS + _SLEEP_FLOAT_TOLERANCE
+            if awake is not None and values.get("sleep", 0.0) + awake > maximum_hours:
+                del values["awake"]
+                flags.add("invalid_sleep_value")
             for key, timestamp in (("night_start_min", start), ("night_end_min", end)):
                 local = timestamp.astimezone(zone)
                 values[key] = local.hour * 60 + local.minute + (local.second + local.microsecond / 1e6) / 60

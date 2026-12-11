@@ -48,7 +48,7 @@ Conduit requires a main conversation with a session ID. The plugin refuses deleg
 
 | Kind | Read categories | Result |
 |---|---|---|
-| `sleep` | Sleep | Sleep score, target, deep and REM comparisons, timing consistency, seven-night shortfall and net debt, and a next-night scenario |
+| `sleep` | Sleep | Sleep score, target, continuity, deep and REM comparisons, timing consistency, seven-night shortfall and net debt, and a next-night scenario |
 | `recovery` | Resting heart rate, HRV, sleep | Relative autonomic score, signal weights, baselines, differences and sleep context |
 | `strain` | Exercise minutes, active energy. A request using `max_hr_bpm` or `use_profile_peak: true` also reads workouts and resting heart rate | Personal activity-volume rank, optional cardiovascular load by workout and a 7 vs 21 day comparison |
 | `workouts` | Workouts | Sessions starting that day, duration, mean/peak HR and effort × minutes when available |
@@ -95,6 +95,12 @@ For each stage, compare its share of the night's classified sleep with the media
 
 Stage estimates have zero score weight. The [methods and evidence](docs/METHODS.md#deep-and-rem-comparisons) explain why a difference from your own history cannot establish poor sleep quality.
 
+### Compare sleep continuity
+
+Ask “How much awake time did I record last night compared with usual?” The same `sleep` request returns `continuity` with awake minutes, recorded awake segments when available through Conduit, and sleep efficiency. Each measure has its own median based on at least 14 usable nights in the preceding 28 days.
+
+One awakening can span several segments. Zero recorded segments can reflect gaps in tracking. Brief segments can also round to zero total minutes. The summaries omit individual segment lengths, so Hermes cannot count awakenings lasting a particular number of minutes. [Continuity comparisons](docs/METHODS.md#sleep-continuity) add no score weight. Efficiency already contributes when time in bed is available.
+
 ### Check sleep debt
 
 Ask “How much sleep did I miss against my goal this week?” Use `{"kind":"sleep"}` for the seven wake dates ending today. For a historical calculation, set `date` to the **last wake date to include**.
@@ -139,7 +145,7 @@ Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart
 
 ## Read the contract
 
-Schema version 1 and algorithm version 0.7.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 0.8.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
 
 - `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
 - `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.

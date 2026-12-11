@@ -37,6 +37,80 @@ class DailyScoresTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             daily("sleep", rows, DAY, target_hours=3.0)
 
+    def test_sleep_continuity_compares_each_metric_with_its_own_prior_nights(self):
+        rows = {
+            ago(offset): {"sleep": 6, "awake": 0.5, "awake_segments": 2, "in_bed": 8}
+            for offset in range(1, 14)
+        }
+        del rows[ago(1)]["in_bed"]
+        rows[ago(27)] = {"sleep": 6, "in_bed": 8}
+        rows[ago(28)] = {"sleep": 6, "awake": 1, "in_bed": 8}
+        rows[ago(29)] = rows[ago(-1)] = {"sleep": 6, "awake": 0, "awake_segments": 0, "in_bed": 6}
+        rows[DAY] = {"sleep": 6, "awake": 0, "awake_segments": 0, "in_bed": 7.5}
+
+        result = daily("sleep", rows, DAY)
+        self.assertEqual(result["continuity"], {
+            "method": "nightly_summary",
+            "extra_score_weight": 0,
+            "prior_window_days": 28,
+            "minimum_n": 14,
+            "segment_durations_available": False,
+            "awake_minutes": {"value": 0, "prior_n": 14, "median": 30, "delta": -30},
+            "awake_segments": {"value": 0, "prior_n": 13, "median": None, "delta": None},
+            "efficiency_pct": {"value": 80, "prior_n": 14, "median": 75, "delta": 5},
+        })
+        self.assertEqual(result["continuity"]["efficiency_pct"]["value"], result["components"]["efficiency"]["value"])
+
+        rows[ago(27)]["awake_segments"] = 1
+        rows[DAY] = {"sleep": 6, "awake_segments": 2}
+        continuity = daily("sleep", rows, DAY)["continuity"]
+        self.assertEqual(continuity["awake_minutes"], {"value": None, "prior_n": 14, "median": 30, "delta": None})
+        self.assertEqual(continuity["awake_segments"], {"value": 2, "prior_n": 14, "median": 2, "delta": 0})
+        self.assertEqual(continuity["efficiency_pct"], {"value": None, "prior_n": 14, "median": 75, "delta": None})
+
+    def test_sleep_continuity_validates_current_and_prior_night_boundaries(self):
+        for sleep, awake, in_bed, minutes, segments, efficiency in (
+            (24, 0.05, 24, 3, 2, 100),
+            (24, 0.05001, 24, None, 2, 100),
+            (0.01, 24.01, 24, None, 2, 0.0417),
+            (6, -1, 8, None, 2, 75),
+            (6, float("inf"), 8, None, 2, 75),
+            (6, float("nan"), 8, None, 2, 75),
+            (6, 0.25, 5, 15, 2, None),
+            (0, 0.25, 8, None, None, None),
+            (24.00001, 0.25, 24, None, None, None),
+            (None, 0.25, 8, None, None, None),
+        ):
+            with self.subTest(sleep=sleep, awake=awake, in_bed=in_bed):
+                night = {"sleep": sleep, "awake": awake, "awake_segments": 2, "in_bed": in_bed}
+                result = daily("sleep", {DAY: night, ago(1): night}, DAY)["continuity"]
+                for metric, value in (
+                    ("awake_minutes", minutes), ("awake_segments", segments), ("efficiency_pct", efficiency),
+                ):
+                    self.assertEqual(result[metric], {
+                        "value": value, "prior_n": int(value is not None), "median": None, "delta": None,
+                    })
+
+    def test_sleep_continuity_preserves_zero_baselines_and_has_no_scoring_effect(self):
+        rows = {
+            ago(offset): {"sleep": 6, "awake": 0, "in_bed": 8, "resting_heart_rate": 60}
+            for offset in range(15)
+        }
+        original_sleep = daily("sleep", rows, DAY)
+        original_sleep.pop("continuity")
+        original_recovery = daily("recovery", rows, DAY)
+        for row in rows.values():
+            row["awake_segments"] = 0
+
+        sleep = daily("sleep", rows, DAY)
+        continuity = sleep.pop("continuity")
+        for metric in ("awake_minutes", "awake_segments"):
+            self.assertEqual(continuity[metric], {"value": 0, "prior_n": 14, "median": 0, "delta": 0})
+        self.assertEqual(sleep, original_sleep)
+        self.assertEqual(daily("recovery", rows, DAY), original_recovery)
+        self.assertNotIn("continuity", original_recovery)
+        self.assertNotIn("continuity", daily("strain", rows, DAY))
+
     def test_sleep_target_uses_bounded_inclusive_prior_quantile(self):
         for prior, expected in (
             ([7.0] * 10 + [8.0] + [9.0] * 3, 7.75),
