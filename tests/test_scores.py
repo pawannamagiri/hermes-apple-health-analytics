@@ -66,6 +66,111 @@ class DailyScoresTests(unittest.TestCase):
         rows[ago(-1)] = {"sleep": 1.0}
         self.assertEqual(daily("sleep", rows, DAY), result)
 
+    def test_sleep_debt_offsets_deficits_and_reports_gross_surplus(self):
+        rows = {ago(offset): {"sleep": 8.0} for offset in range(7)}
+        rows[ago(6)]["sleep"] = 6.0
+        for hours, debt, surplus in ((9.0, 1.0, 1.0), (24.0, 0.0, 16.0)):
+            with self.subTest(hours=hours):
+                rows[ago(2)]["sleep"] = hours
+                result = daily("sleep", rows, DAY, target_hours=8.0)
+                self.assertEqual(result["score"], 100.0)
+                self.assertEqual(result["shortfall_7d"]["value"], 2.0)
+                self.assertEqual(result["sleep_debt_7d"], {
+                    "unit": "h",
+                    "method": "net_target_deficit",
+                    "observed_n": 7,
+                    "missing_n": 0,
+                    "value": debt,
+                    "surplus": surplus,
+                    "confidence": "limited",
+                    "reason": None,
+                })
+                self.assertEqual(result["next_night"], {
+                    "wake_date": ago(-1).isoformat(),
+                    "unit": "h",
+                    "method": "equal_spread_scenario",
+                    "spread_nights": 7,
+                    "base_target": result["target"],
+                    "extra": round(debt / 7, 4),
+                    "value": round(8.0 + debt / 7, 4),
+                    "reason": None,
+                })
+
+    def test_sleep_debt_requires_seven_valid_nights(self):
+        for hours in (None, -1.0, 0.0, 24.00001, float("nan"), float("inf")):
+            with self.subTest(hours=hours):
+                rows = {ago(offset): {"sleep": 8.0} for offset in (0, 1, 2, 4, 5, 6)}
+                if hours is not None:
+                    rows[ago(3)] = {"sleep": hours}
+                result = daily("sleep", rows, DAY, target_hours=8.0)
+                self.assertEqual(result["shortfall_7d"]["observed_n"], 6)
+                self.assertEqual(result["sleep_debt_7d"], {
+                    "unit": "h",
+                    "method": "net_target_deficit",
+                    "observed_n": 6,
+                    "missing_n": 1,
+                    "value": None,
+                    "surplus": None,
+                    "confidence": "unavailable",
+                    "reason": "incomplete_window",
+                })
+                scenario = result["next_night"]
+                self.assertEqual(scenario["base_target"], result["target"])
+                self.assertIsNone(scenario["extra"])
+                self.assertIsNone(scenario["value"])
+                self.assertEqual(scenario["reason"], "incomplete_window")
+
+    def test_sleep_debt_uses_each_nights_prior_and_next_base_includes_requested_night(self):
+        rows = {ago(offset): {"sleep": 7.0} for offset in range(1, 11)}
+        rows.update({ago(offset): {"sleep": 9.0} for offset in range(11, 14)})
+        rows[ago(28)] = {"sleep": 7.0}
+        rows[DAY] = {"sleep": 9.0}
+
+        result = daily("sleep", rows, DAY)
+        self.assertEqual(result["target"]["value"], 7.0)
+        self.assertEqual(result["shortfall_7d"]["value"], 6.0)
+        self.assertEqual(result["sleep_debt_7d"]["value"], 4.0)
+        self.assertEqual(result["sleep_debt_7d"]["surplus"], 2.0)
+        self.assertEqual(result["next_night"]["base_target"], {
+            "value": 8.5, "unit": "h", "source": "prior_q75", "estimated": True,
+        })
+        self.assertEqual(result["next_night"]["extra"], 0.5714)
+        self.assertEqual(result["next_night"]["value"], 9.0714)
+        rows.update({ago(offset): {"sleep": 0.0} for offset in (14, 15)})
+        self.assertEqual(daily("sleep", rows, DAY), result)
+        rows[ago(-1)] = {"sleep": 24.0}
+        self.assertEqual(daily("sleep", rows, DAY), result)
+
+    def test_next_night_applies_upper_limit_before_rounding(self):
+        rows = {ago(offset): {"sleep": 8.0} for offset in range(7)}
+        result = daily("sleep", rows, DAY, target_hours=10.0)
+        self.assertEqual(result["next_night"]["value"], 12.0)
+        self.assertEqual(result["next_night"]["extra"], 2.0)
+        self.assertIsNone(result["next_night"]["reason"])
+
+        rows[DAY]["sleep"] = 7.99999
+        result = daily("sleep", rows, DAY, target_hours=10.0)
+        self.assertEqual(result["sleep_debt_7d"]["value"], 14.0)
+        self.assertIsNone(result["next_night"]["value"])
+        self.assertIsNone(result["next_night"]["extra"])
+        self.assertEqual(result["next_night"]["reason"], "outside_target_range")
+
+        rows = {ago(offset): {"sleep": 5.6} for offset in range(7)}
+        self.assertEqual(daily("sleep", rows, DAY, target_hours=8.8)["next_night"]["value"], 12.0)
+
+    def test_sleep_debt_and_next_night_handle_date_bounds(self):
+        earliest = daily("sleep", {date.min: {"sleep": 8.0}}, date.min)
+        self.assertEqual(earliest["sleep_debt_7d"]["missing_n"], 6)
+        self.assertIsNone(earliest["sleep_debt_7d"]["value"])
+
+        rows = {date.max - timedelta(days=offset): {"sleep": 7.0} for offset in range(7)}
+        latest = daily("sleep", rows, date.max)
+        self.assertEqual(latest["sleep_debt_7d"]["value"], 7.0)
+        self.assertIsNone(latest["next_night"]["wake_date"])
+        self.assertIsNone(latest["next_night"]["value"])
+        self.assertIsNone(latest["next_night"]["extra"])
+        self.assertEqual(latest["next_night"]["reason"], "outside_date_range")
+
     def test_sleep_timing_consistency_wraps_midnight_and_requires_adjacent_pairs(self):
         rows = {
             ago(offset): {"night_start_min": start}
@@ -103,6 +208,8 @@ class DailyScoresTests(unittest.TestCase):
         self.assertEqual(result["components"]["sleep"]["role"], "context")
         self.assertEqual(result["components"]["sleep"]["weight"], 0)
         self.assertEqual(result["quality"]["eligible_signals"], 2)
+        self.assertNotIn("sleep_debt_7d", result)
+        self.assertNotIn("next_night", result)
 
     def test_explicit_sleep_target_keeps_supplied_precision(self):
         target_hours = 8.123456
@@ -118,7 +225,18 @@ class DailyScoresTests(unittest.TestCase):
                 self.assertEqual(result["score"], 73.8602)
 
         self.assertEqual(sleep["shortfall_7d"]["value"], 2.1235)
+        self.assertEqual(sleep["next_night"]["base_target"]["value"], target_hours)
         self.assertEqual(daily("sleep", rows, DAY)["target"]["value"], 8.1235)
+
+    def test_next_night_uses_unrounded_debt_and_base_target(self):
+        target_hours = 8.123456
+        rows = {ago(offset): {"sleep": target_hours} for offset in range(7)}
+        rows[DAY]["sleep"] = 8.122801
+
+        result = daily("sleep", rows, DAY, target_hours=target_hours)
+        self.assertEqual(result["sleep_debt_7d"]["value"], 0.0007)
+        self.assertEqual(result["next_night"]["extra"], 0.0001)
+        self.assertEqual(result["next_night"]["value"], 8.1235)
 
     def test_recovery_requires_history_per_signal_and_never_uses_sleep_alone(self):
         rows = {

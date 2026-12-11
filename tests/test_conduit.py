@@ -96,10 +96,16 @@ class ConduitTests(unittest.TestCase):
 
     def test_sleep_uses_device_calendar_minutes_and_no_clock_consistency(self):
         ctx = Conduit(device("sleep"), device("activity", id="activity-device"))
-        ctx.responses["sleep"] = {"unit": "min", "nights": [{
+        ctx.settings["sleep_goal_hours"] = 8
+        nights = [{
             "night_ending": "2026-03-08", "asleep": 450, "in_bed": 480, "awake": 30,
             "core": 300, "deep": 60, "rem": 90, "source": "private source",
-        }]}
+        }]
+        nights.extend(
+            {"night_ending": (DAY - timedelta(days=offset)).isoformat(), "asleep": minutes}
+            for offset, minutes in enumerate((600, 420, 420, 420, 420, 420), start=1)
+        )
+        ctx.responses["sleep"] = {"unit": "min", "nights": nights}
         result = self.apply(ctx, "sleep")
         self.assert_actions(ctx, "overview", "sleep", "overview")
         self.assertEqual(ctx.calls[1][2], {
@@ -108,14 +114,23 @@ class ConduitTests(unittest.TestCase):
         self.assertEqual(result["date"], DAY.isoformat())
         self.assertEqual(result["range"]["timezone"], ZONE.key)
         self.assertEqual(result["range"]["as_of"], "2026-03-08T20:00:00-05:00")
-        self.assertEqual(result["quality_flags"], ["incomplete_day"])
+        self.assertEqual(result["quality_flags"], ["incomplete_day", "sleep_stages_unavailable"])
         self.assertEqual(result["provenance"], {
             "source": "conduit_health", "metrics": ["sleep"], "observed_at": "2026-03-09T01:00:00+00:00",
             "assumed_platform": "apple_health",
         })
-        self.assertEqual(result["data"]["components"]["sleep"]["value"], 7.5)
-        self.assertEqual(result["data"]["details"]["deep"], 1)
-        self.assertEqual(result["data"]["timing_consistency_14d"]["night_end"], {"median_change": None, "pair_n": 0})
+        data = result["data"]
+        self.assertEqual(data["components"]["sleep"]["value"], 7.5)
+        self.assertEqual(data["details"]["deep"], 1)
+        self.assertEqual(data["timing_consistency_14d"]["night_end"], {"median_change": None, "pair_n": 0})
+        self.assertEqual(data["shortfall_7d"]["value"], 5.5)
+        debt = data["sleep_debt_7d"]
+        self.assertEqual((debt["unit"], debt["value"], debt["surplus"]), ("h", 3.5, 2))
+        self.assertEqual(data["next_night"], {
+            "wake_date": "2026-03-09", "unit": "h", "method": "equal_spread_scenario", "spread_nights": 7,
+            "base_target": {"value": 8, "unit": "h", "source": "profile", "estimated": False},
+            "extra": 0.5, "value": 8.5, "reason": None,
+        })
 
     def test_recovery_uses_explicit_device_and_one_daily_read_plus_sleep(self):
         ctx = Conduit(device("heart", "sleep"), device("heart", id="another-device"))

@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "0.4.0"
+ALGORITHM_VERSION = "0.5.0"
 DAY = timedelta(days=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
 OBSERVATION_CLOCK_SKEW = timedelta(minutes=5)
@@ -340,6 +340,8 @@ def _daily_analytics(args, rows, day, *, sessions=None, complete=False):
     if goal is not None:
         target = data["target"] if kind == "sleep" else data["components"]["sleep"]["target"]
         target["source"] = "profile"
+        if kind == "sleep" and data.get("next_night") is not None:
+            data["next_night"]["base_target"]["source"] = "profile"
     if "max_hr_bpm" in args:
         from .load import cardio_load
 

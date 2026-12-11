@@ -1,13 +1,14 @@
 ---
 name: analytics
-description: Use health_analytics for personal sleep scores, sleep need and debt, recovery, strain, cardiovascular training load, TRIMP, workout effort, Apple Health trends, and exercise–sleep patterns.
+description: Use health_analytics for sleep scores, sleep debt, next-night sleep scenarios, recovery, strain, cardiovascular training load, TRIMP, workout effort, Apple Health trends and exercise–sleep patterns.
 ---
 
 Use this skill only for a user's own requested health analysis in a private context. The profile uses either the official Hermes Mobile connector (default) or explicitly selected Conduit summaries. Both require the relevant Health categories shared with that profile. Respect device and platform permissions. Never switch sources, inspect storage, request write access or route around an unavailable tool.
 
 Call `health_analytics` directly. Choose one `kind` and the minimum scope.
 
-- `sleep` returns sleep ending on `date`, its score, timing consistency, target and seven-night gross shortfall. For last night use the local wake date.
+- `sleep` returns sleep ending on `date`, its score, timing consistency and target. For last night use the local wake date. `shortfall_7d` adds gross deficits across observed nights. `sleep_debt_7d` offsets deficits with above-target hours and floors the net at zero. Each night is compared with its own target. Net debt is null unless all seven consecutive nights ending on `date` have positive recorded sleep.
+- For tonight, use today's `sleep` result. For a past night, use the date before that night's wake date. Check `next_night.wake_date`. The scenario adds one seventh of net debt to that date's base target. Its value is null for incomplete coverage or a total outside the supported 4–12 hour range. Present it only as a hypothetical total based on sleep targets. The formula has no workout bonus, and scores are calculated independently. Treat values from partial or stale syncs as provisional.
 - `recovery` compares daily HRV and resting heart rate with prior readings. The sleep target affects only the sleep context.
 - For `sleep` and `recovery`, omit `target_hours` unless the user explicitly overrides the sleep target for that request (4–12 hours). The tool uses the profile's saved goal when available and estimates a target otherwise.
 - `strain` compares measured exercise minutes or active energy with prior days. Check which metric was selected. A day in progress is incomplete.

@@ -1,4 +1,4 @@
-# Methods and limitations · algorithm 0.4.0
+# Methods and limitations · algorithm 0.5.0
 
 These are descriptive estimates for adults. All weights, stability floors, fallback values, windows and coverage thresholds below are engineering decisions. The references support the choice of signals or describe their limitations. They do not validate this score scale. No diagnostic thresholds, population percentiles, medication guidance or training prescriptions are implied.
 
@@ -51,6 +51,24 @@ Let A be reported hours asleep. Use the request’s `target_hours` first, then t
 [Apple sleep categories](https://developer.apple.com/documentation/healthkit/hkcategoryvaluesleepanalysis) overlap with time in bed. Total asleep already includes any staged and unspecified sleep. Stage duration and wake time are descriptive. Missing in-bed time is common, and observed wake time alone can omit latency and terminal waking. No interruption counts, deep/REM targets or extra restorative credits are inferred. [Consumer tracker agreement with polysomnography varies by stage](https://pubmed.ncbi.nlm.nih.gov/33378539/).
 
 Only nights ending by the cutoff are eligible. Supplied intervals must be positive and no longer than 24 elapsed hours. An asleep duration exceeding that interval by more than 0.05 hours invalidates the night. The same rounding tolerance applies to the sum of stages plus unspecified sleep relative to total sleep. An inconsistent breakdown is suppressed independently of a credible total. Untracked stages stay unknown. Partial coverage can span several nights, so check the requested night's details as well as the window flags.
+
+### Seven-night net sleep debt
+
+For the seven local wake dates ending on D, use the same nightly targets Tᵢ as gross shortfall. A fixed goal applies retrospectively across the window. An automatic target for each night uses only observations before that night. Work in hours and round only after calculation.
+
+* `sleep_debt_7d.surplus` = Σ max(Aᵢ − Tᵢ, 0).
+* `sleep_debt_7d.value` = max(0, Σ(Tᵢ − Aᵢ)). A longer night can offset a shorter one anywhere in the same window. No surplus carries into an unrelated window. A night dropping out of the window can change the result even if the latest night meets its goal.
+* Require seven usable totals greater than zero and at most 24 hours. A zero summary cannot verify a sleepless night. From version 0.5.0 onward, daily scores, automatic sleep targets and shortfall calculations exclude zero sleep totals. With a gap, report counts and `incomplete_window`, leaving both net debt and surplus null. Gross shortfall can still report a partial sum. Count each dated total once, with no separate nap credit. The upstream source determines what each total includes.
+
+The result describes time relative to a goal. A zero balance establishes only that the seven-night total met the summed targets. A [review of recovery studies](https://pubmed.ncbi.nlm.nih.gov/37193276/) found that outcomes such as alertness and mood can recover at different rates.
+
+### Next-night scenario
+
+Use the next local wake date D+1. Calculate its `base_target` with the same rules, allowing sleep observations through D. A fixed target remains fixed. For a complete window, `extra` = net debt / 7 and `value` = base target + extra, in hours. Seven is a transparent planning interval chosen to match the measurement window. The hypothetical calculation holds that base constant. Recomputing tomorrow rolls the window and can change both terms. No projected value feeds back into the baseline, future debt or any score.
+
+An incomplete window leaves the adjustment and scenario total null. A total above the tool's supported 12-hour target range also leaves both null (`outside_target_range`). The range is a software constraint. Check the sync cutoff and quality flags because a recorded night can still be revised. To evaluate what was known before a particular night, request the preceding wake date. Later edits and the current profile goal can affect a retrospective calculation.
+
+The plugin makes no claim that the body needs exactly these additional hours. [Athlete sleep research](https://bjsm.bmj.com/content/55/7/356) identifies multiple factors affecting sleep. We found no validated conversion from the available daily exercise minutes or workout estimates to extra minutes of required sleep. Use `patterns` to study recorded activity and subsequent sleep separately.
 
 ## Recovery
 

@@ -48,7 +48,7 @@ Conduit requires a main conversation with a session ID. The plugin refuses deleg
 
 | Kind | Read categories | Result |
 |---|---|---|
-| `sleep` | Sleep | Sleep score, target, stage durations when available, night timing consistency and seven-night gross shortfall |
+| `sleep` | Sleep | Sleep score, target, available stages, timing consistency, seven-night shortfall and net debt, and a next-night scenario |
 | `recovery` | Resting heart rate, HRV, sleep | Relative autonomic score, signal weights, baselines, differences and sleep context |
 | `strain` | Exercise minutes, active energy. A request using `max_hr_bpm` or `use_profile_peak: true` also reads workouts and resting heart rate | Personal activity-volume rank, optional cardiovascular load by workout and a 7 vs 21 day comparison |
 | `workouts` | Workouts | Sessions starting that day, duration, mean/peak HR and effort × minutes when available |
@@ -80,6 +80,16 @@ Each of these examples is a separate tool request.
 To use the same goal across sessions, set `sleep_goal_hours` under `plugins.entries.hermes-health-analytics.settings` in the private profile's `config.yaml`. Use a number from 4 to 12 in decimal hours. For example, `sleep_goal_hours: 8.25` means 8 hours 15 minutes. Hermes stores the setting in plain text and includes the goal in sleep and recovery results. The plugin does not send it to either connector or sync it with another app.
 
 Omit `target_hours` to use the saved goal. It applies to the sleep score, all seven nights of gross shortfall and the sleep context in recovery. The returned target identifies its source as `profile`. To restore automatic estimation, remove `sleep_goal_hours`. Historical requests and resumed Mobile requests use the current goal. To repeat a calculation after changing your goal, pass the original fixed target as `target_hours` with the same observations.
+
+### Check sleep debt
+
+Ask “How much sleep did I miss against my goal this week?” Use `{"kind":"sleep"}` for the seven wake dates ending today. For a historical calculation, set `date` to the **last wake date to include**.
+
+- `shortfall_7d` adds the hours missed on short nights. Check the observation count because it can cover part of a week.
+- `sleep_debt_7d` credits hours above the goal within the same week. Its value bottoms out at zero and requires seven usable nights. Missing nights leave the balance unknown.
+- `next_night` shows the arithmetic result of spreading that balance evenly over seven more nights, starting with the next wake date. It leaves the saved goal, sleep score and recovery score unchanged. It cannot determine how long recovery will take.
+
+For example, with an 8-hour goal, six 7-hour nights and one 9-hour night leave 6 hours of gross shortfall and 5 hours of net debt. The scenario adds about 43 minutes per night. All three results use the same sleep summaries. No activity or heart readings are needed.
 
 ### Estimate cardiovascular training load
 
@@ -115,7 +125,7 @@ Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart
 
 ## Read the contract
 
-Schema version 1 and algorithm version 0.4.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 0.5.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
 
 - `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
 - `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.

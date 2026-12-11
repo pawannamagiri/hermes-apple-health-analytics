@@ -4,7 +4,9 @@ Sleep uses 85% capped duration adequacy and 15% valid asleep/in-bed
 efficiency, or duration alone. Its automatic target is the inclusive 75th
 percentile of at least 14 prior observations in 28 nights, bounded to 7–9 h,
 with an 8 h default. Seven-night shortfall sums each observed night's deficit
-against that night's own target. A surplus never cancels a deficit.
+against that night's own target. Net target deficit lets surplus offset
+deficits and requires seven valid nights. The next-night scenario adds one
+seventh of the net deficit to the next wake date's target.
 Sleep timing consistency uses the median shortest clock change, in minutes,
 for night starts and ends across adjacent calendar nights in the last 14
 nights, including the requested night. Each estimate needs five valid pairs
@@ -24,7 +26,7 @@ day in the 7-day window.
 """
 
 from datetime import date, timedelta
-from math import isfinite, log, tanh
+from math import fsum, isfinite, log, tanh
 from statistics import mean, median, quantiles
 
 
@@ -74,6 +76,7 @@ def daily(kind: str, rows: Rows, day: date, target_hours: float | None = None) -
     if target_hours is not None:
         if kind == "sleep":
             rounded["target"]["value"] = target_hours
+            rounded["next_night"]["base_target"]["value"] = target_hours
         elif kind == "recovery":
             rounded["components"]["sleep"]["target"]["value"] = target_hours
     return rounded
@@ -92,6 +95,8 @@ def _round_output(value):
 def _value(row, key):
     value = row.get(key)
     if value is None or not isfinite(value) or value < 0:
+        return None
+    if key == "sleep" and not 0 < value <= 24:
         return None
     if key in ("heart_rate_variability", "resting_heart_rate") and value == 0:
         return None
@@ -198,14 +203,18 @@ def _timing_consistency(rows, day):
 
 def _sleep(rows, day, explicit):
     result = _sleep_snapshot(rows, day, explicit)
-    deficits = []
+    gaps = []
     for offset in range(min(7, day.toordinal())):
         night = day - timedelta(days=offset)
         hours = _value(rows.get(night, {}), "sleep")
-        if hours is not None:
-            prior = _history(rows, night, "sleep")
-            target = _sleep_target(prior, explicit)["value"]
-            deficits.append(max(target - hours, 0.0))
+        if hours is None:
+            continue
+        prior = _history(rows, night, "sleep")
+        target = _sleep_target(prior, explicit)["value"]
+        gaps.append(target - hours)
+
+    complete = len(gaps) == 7
+    debt = max(0.0, fsum(gaps)) if complete else None
 
     row = rows.get(day, {})
     details = {key: _value(row, key) for key in ("in_bed", "awake", "deep", "rem", "core")}
@@ -216,12 +225,55 @@ def _sleep(rows, day, explicit):
         "details": {"unit": "h", **details},
         "timing_consistency_14d": _timing_consistency(rows, day),
         "shortfall_7d": {
-            "value": sum(deficits) if deficits else None,
+            "value": sum(max(gap, 0.0) for gap in gaps) if gaps else None,
             "unit": "h",
-            "observed_n": len(deficits),
-            "missing_n": 7 - len(deficits),
+            "observed_n": len(gaps),
+            "missing_n": 7 - len(gaps),
         },
+        "sleep_debt_7d": {
+            "unit": "h",
+            "method": "net_target_deficit",
+            "observed_n": len(gaps),
+            "missing_n": 7 - len(gaps),
+            "value": debt,
+            "surplus": fsum(-gap for gap in gaps if gap < 0) if complete else None,
+            "confidence": "limited" if complete else "unavailable",
+            "reason": None if complete else "incomplete_window",
+        },
+        "next_night": _next_night(rows, day, explicit, debt),
         "quality": {"missing": missing, "prior_window_days": PRIOR_DAYS},
+    }
+
+
+def _next_night(rows, day, explicit, debt):
+    wake_date = (day + timedelta(days=1)).isoformat() if day < date.max else None
+    # The next wake date's prior window includes the requested night.
+    prior = _history(rows, day, "sleep", start=0, stop=PRIOR_DAYS)
+    base_target = _sleep_target(prior, explicit)
+    spread_nights = 7
+    extra = value = None
+    if debt is None:
+        reason = "incomplete_window"
+    elif wake_date is None:
+        reason = "outside_date_range"
+    else:
+        reason = None
+        extra = debt / spread_nights
+        value = base_target["value"] + extra
+        # Allow floating-point noise at the 12-hour limit.
+        if value - 12 > 1e-12:
+            extra = value = None
+            reason = "outside_target_range"
+
+    return {
+        "wake_date": wake_date,
+        "unit": "h",
+        "method": "equal_spread_scenario",
+        "spread_nights": spread_nights,
+        "base_target": base_target,
+        "extra": extra,
+        "value": value,
+        "reason": reason,
     }
 
 

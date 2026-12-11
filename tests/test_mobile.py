@@ -218,12 +218,22 @@ class MobileTests(unittest.TestCase):
                 })
                 self.assertEqual(data["score"], score)
                 self.assertEqual(data["shortfall_7d"]["value"], shortfall)
+                self.assertIsNone(data["sleep_debt_7d"]["value"])
+                scenario = data["next_night"]
+                self.assertEqual(scenario["wake_date"], "2026-03-10")
+                self.assertEqual(scenario["base_target"], data["target"])
+                self.assertIsNone(scenario["value"])
 
         self.assertEqual(first.calls[:2], second.calls)
         self.assertEqual(first.calls[2:], second.calls)
-        self.assertEqual(set(first.calls[1][1]), {
-            "start", "end", "metrics", "interval", "device_id", "wait_seconds", "notify_when_ready",
-        })
+        self.assertEqual(second.calls, [
+            ("mobile_devices", {}),
+            ("mobile_health_summary", {
+                "start": "2026-02-02T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
+                "metrics": ["sleep"], "interval": "day", "device_id": DEVICE,
+                "wait_seconds": 15, "notify_when_ready": False,
+            }),
+        ])
 
     def test_invalid_sleep_goal_is_scoped_and_validated_before_dispatch(self):
         ctx = Connector(device(["sleep", "workouts"]))
@@ -439,7 +449,7 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.4.0")
+        self.assertEqual(opted_in["algorithm_version"], "0.5.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])
