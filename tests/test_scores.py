@@ -333,6 +333,168 @@ class DailyScoresTests(unittest.TestCase):
             "night_end": {"median_change": None, "pair_n": 4},
         })
 
+    def test_timing_baseline_uses_prior_calendar_window_and_wraps_midnight(self):
+        offsets = [offset for offset in range(1, 28) if ago(offset).weekday() < 5][:13] + [28]
+        rows = {
+            ago(offset): {
+                "sleep": 8, "night_start_min": 1430 if index % 2 else 10,
+                "night_end_min": 1439.99998,
+            }
+            for index, offset in enumerate(offsets)
+        }
+        rows[ago(29)] = rows[ago(-1)] = {"sleep": 8, "night_start_min": 720, "night_end_min": 720}
+        rows[DAY] = {"sleep": 8, "night_start_min": 5, "night_end_min": 1439.99996}
+
+        baseline = daily("sleep", rows, DAY)["timing_baseline_28d"]
+        self.assertEqual(baseline, {
+            "method": "circular_mean", "unit": "local_min_since_midnight", "delta_unit": "min",
+            "score_weight": 0, "prior_window_days": 28, "minimum_n": 14, "minimum_resultant": 0.5,
+            "night_start": {
+                "value": 5, "prior_n": 14, "mean": 0, "delta": 5, "resultant": 0.999,
+                "weekday_n": 14, "weekend_n": 0, "weekend_shift": None,
+            },
+            "night_end": {
+                "value": 0, "prior_n": 14, "mean": 0, "delta": 0, "resultant": 1,
+                "weekday_n": 14, "weekend_n": 0, "weekend_shift": None,
+            },
+        })
+
+        rows[DAY]["night_end_min"] = 1435
+        self.assertEqual(daily("sleep", rows, DAY)["timing_baseline_28d"]["night_end"]["delta"], -5)
+
+    def test_timing_baseline_requires_count_and_concentration_and_handles_opposite_clock(self):
+        rows = {
+            ago(offset): {
+                "sleep": 8, "night_start_min": 120 if offset % 2 else 600,
+                "night_end_min": 119 if offset % 2 else 601,
+            }
+            for offset in range(1, 14)
+        }
+        rows[DAY] = {"sleep": 8, "night_start_min": 1080, "night_end_min": 360}
+        sparse = daily("sleep", rows, DAY)["timing_baseline_28d"]["night_start"]
+        self.assertEqual(sparse["prior_n"], 13)
+        self.assertGreater(sparse["resultant"], 0.5)
+        self.assertIsNone(sparse["mean"])
+
+        rows[ago(14)] = {"sleep": 8, "night_start_min": 600, "night_end_min": 601}
+        baseline = daily("sleep", rows, DAY)["timing_baseline_28d"]
+        self.assertEqual(baseline["night_start"]["resultant"], 0.5)
+        self.assertEqual(baseline["night_start"]["mean"], 360)
+        self.assertIsNone(baseline["night_start"]["delta"])
+        self.assertEqual(baseline["night_end"]["prior_n"], 14)
+        self.assertLess(baseline["night_end"]["resultant"], 0.5)
+        self.assertIsNone(baseline["night_end"]["mean"])
+
+    def test_timing_baseline_compares_weekends_by_wake_date_when_each_group_is_eligible(self):
+        weekdays = [ago(offset) for offset in range(1, 29) if ago(offset).weekday() < 5]
+        weekends = [ago(offset) for offset in range(1, 29) if ago(offset).weekday() >= 5]
+        rows = {
+            **{day: {"sleep": 8, "night_start_min": 1430, "night_end_min": 10} for day in weekdays},
+            **{day: {"sleep": 8, "night_start_min": 10, "night_end_min": 1430} for day in weekends},
+        }
+        baseline = daily("sleep", rows, DAY)["timing_baseline_28d"]
+        self.assertEqual(baseline["night_start"]["weekend_shift"], 20)
+        self.assertEqual(baseline["night_end"]["weekend_shift"], -20)
+
+        for day in weekends[4:]:
+            del rows[day]["night_start_min"]
+        for day in weekdays[10:]:
+            del rows[day]["night_end_min"]
+        minimum = daily("sleep", rows, DAY)["timing_baseline_28d"]
+        self.assertEqual(minimum["night_start"]["weekend_shift"], 20)
+        self.assertEqual(minimum["night_end"]["weekend_shift"], -20)
+        del rows[weekends[3]]["night_start_min"]
+        del rows[weekdays[9]]["night_end_min"]
+
+        sparse = daily("sleep", rows, DAY)["timing_baseline_28d"]
+        self.assertEqual(sparse["night_start"]["weekend_n"], 3)
+        self.assertEqual(sparse["night_end"]["weekday_n"], 9)
+        for clock in sparse["night_start"], sparse["night_end"]:
+            self.assertIsNotNone(clock["mean"])
+            self.assertIsNone(clock["weekend_shift"])
+
+        for day in weekdays + weekends:
+            rows[day].update(night_start_min=0, night_end_min=0)
+        for day in weekends[:4]:
+            rows[day]["night_start_min"] = 720
+        for day in weekdays[:6]:
+            rows[day]["night_end_min"] = 720
+        dispersed = daily("sleep", rows, DAY)["timing_baseline_28d"]
+        for clock in dispersed["night_start"], dispersed["night_end"]:
+            self.assertIsNotNone(clock["mean"])
+            self.assertIsNone(clock["weekend_shift"])
+
+        for day in weekends:
+            rows[day]["night_start_min"] = 700
+        overall_dispersed = daily("sleep", rows, DAY)["timing_baseline_28d"]["night_start"]
+        self.assertIsNone(overall_dispersed["mean"])
+        self.assertIsNone(overall_dispersed["weekend_shift"])
+
+        for day in weekends[:4]:
+            rows[day]["night_start_min"] = 720
+        for day in weekends[4:]:
+            del rows[day]["night_start_min"]
+        opposite = daily("sleep", rows, DAY)["timing_baseline_28d"]["night_start"]
+        self.assertEqual(opposite["mean"], 0)
+        self.assertIsNone(opposite["weekend_shift"])
+
+    def test_timing_baseline_rejects_invalid_clocks_and_sleep_independently(self):
+        rows = {
+            ago(offset): {"sleep": 8, "night_start_min": 1200, "night_end_min": 400}
+            for offset in range(1, 15)
+        }
+        for offset, invalid in enumerate((True, -1, 1440, float("nan"), float("inf"), None, "1200"), 15):
+            rows[ago(offset)] = {"sleep": 8, "night_start_min": invalid, "night_end_min": 400}
+        for offset, invalid in enumerate((True, 0, 24.01, float("nan"), float("inf"), None, -1), 22):
+            rows[ago(offset)] = {"sleep": invalid, "night_start_min": 0, "night_end_min": 0}
+        rows[DAY] = {"sleep": 24, "night_start_min": True, "night_end_min": 0}
+
+        baseline = daily("sleep", rows, DAY)["timing_baseline_28d"]
+        self.assertEqual(baseline["night_start"]["prior_n"], 14)
+        self.assertEqual(baseline["night_start"]["mean"], 1200)
+        self.assertIsNone(baseline["night_start"]["value"])
+        self.assertIsNone(baseline["night_start"]["delta"])
+        self.assertEqual(baseline["night_end"]["prior_n"], 21)
+        self.assertEqual(baseline["night_end"]["value"], 0)
+        self.assertEqual(baseline["night_end"]["delta"], -400)
+
+        rows[DAY]["sleep"] = 0
+        invalid_current = daily("sleep", rows, DAY)["timing_baseline_28d"]["night_end"]
+        self.assertEqual(invalid_current["mean"], 400)
+        self.assertIsNone(invalid_current["value"])
+        self.assertIsNone(invalid_current["delta"])
+
+        earliest = daily("sleep", {}, date.min)["timing_baseline_28d"]
+        for clock in earliest["night_start"], earliest["night_end"]:
+            self.assertEqual(clock, {
+                "value": None, "prior_n": 0, "mean": None, "delta": None, "resultant": None,
+                "weekday_n": 0, "weekend_n": 0, "weekend_shift": None,
+            })
+
+    def test_timing_baseline_is_sleep_only_and_has_no_scoring_effect(self):
+        rows = {
+            ago(offset): {"sleep": 6, "in_bed": 8, "resting_heart_rate": 60}
+            for offset in range(15)
+        }
+        original_sleep = daily("sleep", rows, DAY)
+        original_recovery = daily("recovery", rows, DAY)
+        for row in rows.values():
+            row.update(night_start_min=1320, night_end_min=360)
+
+        sleep = daily("sleep", rows, DAY)
+        self.assertEqual(sleep.pop("timing_baseline_28d")["night_start"]["mean"], 1320)
+        self.assertEqual(sleep.pop("timing_consistency_14d"), {
+            "unit": "min",
+            "night_start": {"median_change": 0, "pair_n": 13},
+            "night_end": {"median_change": 0, "pair_n": 13},
+        })
+        original_sleep.pop("timing_baseline_28d")
+        original_sleep.pop("timing_consistency_14d")
+        self.assertEqual(sleep, original_sleep)
+        self.assertEqual(daily("recovery", rows, DAY), original_recovery)
+        self.assertNotIn("timing_baseline_28d", original_recovery)
+        self.assertNotIn("timing_baseline_28d", daily("strain", rows, DAY))
+
     def test_sleep_stage_comparison_requires_complete_staged_totals(self):
         complete = {"sleep": 8, "deep": 2, "core": 4, "rem": 2}
         for row, status, share in (

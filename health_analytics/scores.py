@@ -30,7 +30,7 @@ day in the 7-day window.
 """
 
 from datetime import date, timedelta
-from math import fsum, inf, isfinite, log, tanh
+from math import atan2, cos, fsum, hypot, inf, isclose, isfinite, log, remainder, sin, tanh, tau
 from statistics import mean, median, quantiles
 
 from .normalize import (
@@ -46,6 +46,9 @@ MIN_PRIOR = 14
 DEBT_NIGHTS = 7
 SLEEP_TARGET_LIMIT_TOLERANCE = 1e-12
 SLEEP_STAGES = ("deep", "rem", "core")
+MINUTES_PER_DAY = 1440
+TIMING_MIN_RESULTANT = 0.5
+TIMING_FLOAT_TOLERANCE = 1e-12
 HIGHER_MEANS = {
     "sleep": "greater sleep adequacy",
     "recovery": "more favorable recovery signals relative to personal history",
@@ -315,6 +318,93 @@ def _timing_consistency(rows, day):
     return result
 
 
+def _timing_sleep_row(row):
+    hours = row.get("sleep")
+    return row if type(hours) in (int, float) and 0 < hours <= 24 else {}
+
+
+def _clock_minutes(row, key):
+    value = row.get(key)
+    return value if type(value) in (int, float) and 0 <= value < MINUTES_PER_DAY else None
+
+
+def _circular_timing(values, minimum_n):
+    n = len(values)
+    if not n:
+        return None, None
+
+    angles = [value * tau / MINUTES_PER_DAY for value in values]
+    x = fsum(cos(angle) for angle in angles) / n
+    y = fsum(sin(angle) for angle in angles) / n
+    resultant = min(1.0, hypot(x, y))
+    concentrated = resultant > TIMING_MIN_RESULTANT or isclose(
+        resultant, TIMING_MIN_RESULTANT, rel_tol=0, abs_tol=TIMING_FLOAT_TOLERANCE,
+    )
+    center = atan2(y, x) * MINUTES_PER_DAY / tau if n >= minimum_n and concentrated else None
+    return center, resultant
+
+
+def _clock_output(value):
+    if value is None:
+        return None
+    # Rounding a time just before midnight can carry it into the next day.
+    return _round_output(value % MINUTES_PER_DAY) % MINUTES_PER_DAY
+
+
+def _clock_delta(value, center):
+    if value is None or center is None:
+        return None
+    delta = remainder(value - center, MINUTES_PER_DAY)
+    if isclose(abs(delta), MINUTES_PER_DAY / 2, rel_tol=0, abs_tol=TIMING_FLOAT_TOLERANCE):
+        return None
+    return delta
+
+
+def _timing_baseline(rows, day):
+    current = _timing_sleep_row(rows.get(day, {}))
+    nights = []
+    for offset in range(1, min(PRIOR_DAYS + 1, day.toordinal())):
+        wake_date = day - timedelta(days=offset)
+        night = _timing_sleep_row(rows.get(wake_date, {}))
+        if night:
+            nights.append((wake_date.weekday() >= 5, night))
+
+    result = {
+        "method": "circular_mean",
+        "unit": "local_min_since_midnight",
+        "delta_unit": "min",
+        "score_weight": 0,
+        "prior_window_days": PRIOR_DAYS,
+        "minimum_n": MIN_PRIOR,
+        "minimum_resultant": TIMING_MIN_RESULTANT,
+    }
+    for label in ("night_start", "night_end"):
+        key = f"{label}_min"
+        value = _clock_minutes(current, key)
+        weekday, weekend = [], []
+        for is_weekend, night in nights:
+            if (minutes := _clock_minutes(night, key)) is not None:
+                (weekend if is_weekend else weekday).append(minutes)
+
+        center, resultant = _circular_timing(weekday + weekend, MIN_PRIOR)
+        weekend_shift = None
+        if center is not None:
+            weekday_center, _ = _circular_timing(weekday, 10)
+            weekend_center, _ = _circular_timing(weekend, 4)
+            weekend_shift = _clock_delta(weekend_center, weekday_center)
+        result[label] = {
+            "value": _clock_output(value),
+            "prior_n": len(weekday) + len(weekend),
+            "mean": _clock_output(center),
+            "delta": _clock_delta(value, center),
+            "resultant": resultant,
+            "weekday_n": len(weekday),
+            "weekend_n": len(weekend),
+            "weekend_shift": weekend_shift,
+        }
+    return result
+
+
 def _stage_hours(row, stage):
     value = row.get(stage)
     return value if type(value) in (int, float) and 0 <= value < inf else None
@@ -395,6 +485,7 @@ def _sleep(rows, day, explicit):
         "continuity": _sleep_continuity(rows, day, row, hours),
         "stage_comparison": _stage_comparison(rows, day, row, hours),
         "timing_consistency_14d": _timing_consistency(rows, day),
+        "timing_baseline_28d": _timing_baseline(rows, day),
         "shortfall_7d": {
             "value": sum(max(gap, 0.0) for gap in gaps) if gaps else None,
             "unit": "h",

@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "0.8.0"
+ALGORITHM_VERSION = "0.9.0"
 DAY = timedelta(days=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
 OBSERVATION_CLOCK_SKEW = timedelta(minutes=5)

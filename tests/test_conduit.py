@@ -94,7 +94,7 @@ class ConduitTests(unittest.TestCase):
                 self.apply(ctx, "sleep", **options)
             self.assert_actions(ctx)
 
-    def test_sleep_uses_device_calendar_minutes_and_no_clock_consistency(self):
+    def test_sleep_without_timestamps_uses_device_calendar_and_minutes(self):
         ctx = Conduit(device("sleep"), device("activity", id="activity-device"))
         ctx.settings["sleep_goal_hours"] = 8
         nights = [{
@@ -131,7 +131,8 @@ class ConduitTests(unittest.TestCase):
         stages = data["stage_comparison"]
         self.assertEqual(stages["status"], "insufficient_history")
         self.assertEqual((stages["deep"]["share_pct"], stages["rem"]["share_pct"]), (13.3333, 20))
-        self.assertEqual(data["timing_consistency_14d"]["night_end"], {"median_change": None, "pair_n": 0})
+        for clock in ("night_start", "night_end"):
+            self.assertEqual(data["timing_consistency_14d"][clock], {"median_change": None, "pair_n": 0})
         self.assertEqual(data["shortfall_7d"]["value"], 5.5)
         debt = data["sleep_debt_7d"]
         self.assertEqual((debt["unit"], debt["value"], debt["surplus"]), ("h", 3.5, 2))
@@ -151,6 +152,81 @@ class ConduitTests(unittest.TestCase):
         self.assertEqual(stages["status"], "incomplete_stages")
         self.assertIsNone(stages["deep"]["share_pct"])
         self.assertIsNone(stages["rem"]["share_pct"])
+
+    def test_sleep_clocks_use_device_time_across_midnight_and_dst(self):
+        ctx = Conduit(device("sleep", "heart", "activity"))
+        nights = [
+            {"night_ending": "2026-03-07", "asleep": 430,
+             "bedtime": "2026-03-07T05:55:30.6Z", "wake_time": "2026-03-08T01:15:30.6+12:00"},
+            # The spring-forward interval is 385 minutes in UTC with 3 minutes of rounding allowance.
+            {"night_ending": "2026-03-08", "asleep": 388,
+             "bedtime": "2026-03-08T06:05:00Z", "wake_time": "2026-03-08T07:30:00-05:00"},
+        ]
+        for offset in range(2, 8):
+            wake_date = DAY - timedelta(days=offset)
+            evening = offset % 2 == 1
+            bed_date = wake_date - timedelta(days=1) if evening else wake_date
+            bed_clock, wake_clock = ("23:55:30.6", "07:15:30.6") if evening else ("00:05:00", "07:30:00")
+            nights.append({
+                "night_ending": wake_date.isoformat(), "asleep": 388,
+                "bedtime": f"{bed_date}T{bed_clock}-06:00", "wake_time": f"{wake_date}T{wake_clock}-06:00",
+            })
+        ctx.responses["sleep"] = {"unit": "min", "nights": nights}
+        with patch("health_analytics.mobile._now", return_value=NOW):
+            raw = health_analytics(ctx, {"kind": "sleep", "target_hours": 8}, session_id=SESSION)
+        result = json.loads(raw)
+        self.assert_actions(ctx, "overview", "sleep", "overview")
+        self.assertEqual(ctx.calls[1][2], {
+            "action": "sleep", "device": DEVICE_ID, "from": "2026-02-08", "to": "2026-03-08",
+        })
+        self.assertEqual(result["provenance"]["metrics"], ["sleep"])
+        self.assertNotIn("invalid_sleep_bounds", result["quality_flags"])
+        timing = result["data"]["timing_consistency_14d"]
+        self.assertEqual(timing["night_start"], {"median_change": 9.49, "pair_n": 7})
+        self.assertEqual(timing["night_end"], {"median_change": 14.49, "pair_n": 7})
+        for night in nights:
+            for field in ("bedtime", "wake_time"):
+                self.assertNotIn(night[field], raw)
+
+    def test_sleep_invalid_clocks_preserve_scores_and_totals(self):
+        prior = {"night_ending": "2026-03-07", "asleep": 430,
+                 "bedtime": "2026-03-07T05:55:00Z", "wake_time": "2026-03-07T13:15:00Z"}
+        bedtime, wake_time = "2026-03-08T06:05:00Z", "2026-03-08T12:30:00Z"
+        cases = (
+            ("missing bedtime", {"wake_time": wake_time}, 385),
+            ("missing wake time", {"bedtime": bedtime}, 385),
+            ("null wake time", {"bedtime": bedtime, "wake_time": None}, 385),
+            ("clock only", {"bedtime": "00:05", "wake_time": wake_time}, 385),
+            ("naive", {"bedtime": bedtime, "wake_time": "2026-03-08T12:30:00"}, 385),
+            ("malformed", {"bedtime": bedtime, "wake_time": 1230}, 385),
+            ("overflow", {"bedtime": "0001-01-01T00:00:00+01:00", "wake_time": wake_time}, 385),
+            ("zero elapsed", {"bedtime": wake_time, "wake_time": wake_time}, 385),
+            ("reversed", {"bedtime": wake_time, "wake_time": bedtime}, 385),
+            ("over 24 hours", {"bedtime": "2026-03-07T12:29:59Z", "wake_time": wake_time}, 385),
+            ("UTC elapsed plus rounding", {"bedtime": bedtime, "wake_time": wake_time}, 388.01),
+            ("missing asleep", {"bedtime": bedtime, "wake_time": wake_time}, None),
+            ("zero asleep", {"bedtime": bedtime, "wake_time": wake_time}, 0),
+            ("invalid asleep", {"bedtime": bedtime, "wake_time": wake_time}, "385"),
+            ("wrong local date", {"bedtime": "2026-03-07T19:00:00Z", "wake_time": "2026-03-08T03:00:00Z"}, 385),
+            ("beyond sync cutoff", {"bedtime": "2026-03-08T18:00:00Z", "wake_time": "2026-03-09T01:00:01Z"}, 385),
+        )
+        for reason, clocks, asleep in cases:
+            with self.subTest(reason=reason):
+                ctx = Conduit(device("sleep"))
+                current = {"night_ending": DAY.isoformat(), "asleep": asleep, "in_bed": 480, "awake": 30}
+                ctx.responses["sleep"] = {"unit": "min", "nights": [prior, current]}
+                baseline = self.apply(ctx, "sleep", target_hours=8)
+
+                current.update(clocks)
+                ctx.calls.clear()
+                result = self.apply(ctx, "sleep", target_hours=8)
+                self.assert_actions(ctx, "overview", "sleep", "overview")
+                self.assertEqual(result["quality_flags"], sorted([*baseline["quality_flags"], "invalid_sleep_bounds"]))
+                data = result["data"]
+                for clock in ("night_start", "night_end"):
+                    self.assertEqual(data["timing_consistency_14d"][clock], {"median_change": None, "pair_n": 0})
+                for key in ("score", "components", "details", "continuity", "sleep_debt_7d"):
+                    self.assertEqual(data[key], baseline["data"][key])
 
     def test_sleep_only_reports_valid_conduit_wake_counts(self):
         maximum = 2**53 - 1
@@ -201,13 +277,16 @@ class ConduitTests(unittest.TestCase):
                     for i in range(15)
                 ],
             },
-            "sleep": {"unit": "min", "nights": [{"night_ending": DAY.isoformat(), "asleep": 420}]},
+            "sleep": {"unit": "min", "nights": [{
+                "night_ending": DAY.isoformat(), "asleep": 420, "bedtime": "23:00", "wake_time": "06:00",
+            }]},
         }
         result = self.apply(ctx, "recovery", device_id=DEVICE_ID)
         self.assert_actions(ctx, "overview", "daily", "sleep", "overview")
         self.assertEqual(ctx.calls[1][2]["metrics"], ["heart_rate_variability", "resting_heart_rate"])
         self.assertEqual([ctx.calls[i][2]["from"] for i in (1, 2)], ["2026-02-08", "2026-02-01"])
         self.assertEqual(result["range"]["start_date"], "2026-02-01")
+        self.assertNotIn("invalid_sleep_bounds", result["quality_flags"])
         self.assertEqual(result["data"]["components"]["heart_rate_variability"]["value"], 30)
         self.assertEqual(result["data"]["components"]["sleep"]["value"], 7)
         self.assertGreater(result["data"]["score"], 50)
@@ -489,7 +568,10 @@ class ConduitTests(unittest.TestCase):
         ):
             with self.subTest(code=code):
                 ctx = Conduit(device("sleep"))
-                ctx.responses["sleep"] = {"unit": "min", "nights": []}
+                ctx.responses["sleep"] = {"unit": "min", "nights": [{
+                    "night_ending": DAY.isoformat(), "asleep": 360,
+                    "bedtime": "2026-03-08T06:05:00Z", "wake_time": "2026-03-08T12:30:00Z",
+                }]}
                 ctx.after = {"ok": True, **new_overview}
                 with self.assertRaisesRegex(AnalyticsError, code):
                     self.apply(ctx, "sleep")

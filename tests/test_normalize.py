@@ -158,6 +158,18 @@ class NormalizeTests(unittest.TestCase):
         self.assertEqual(rows, {})
         self.assertEqual(flags, ["duplicate_sleep_date"])
 
+    def test_sleep_accepts_exact_three_minute_rounding_allowance(self):
+        night = {
+            "start": "2026-03-08T06:05:00Z", "end": "2026-03-08T12:10:00Z",
+            "asleep_hours": 368 / 60,
+        }
+        payload = summary(sleep={"nights": [night]})
+        rows, _, flags = normalize(payload, ["sleep"], FIRST, DAY, DEVICE_ZONE)
+        self.assertEqual(rows, {DAY: {
+            "sleep": 368 / 60, "night_start_min": 5.0, "night_end_min": 430.0,
+        }})
+        self.assertEqual(flags, ["sleep_stages_unavailable"])
+
     def test_sleep_omits_awake_time_that_exceeds_elapsed_night(self):
         night = {
             "start": "2026-03-07T21:00:00-06:00", "end": "2026-03-08T06:00:00-05:00",

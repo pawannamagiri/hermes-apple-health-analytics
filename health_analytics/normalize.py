@@ -56,6 +56,10 @@ def _timestamp(value: object) -> datetime | None:
         return None
 
 
+def _clock_minutes(local: datetime) -> float:
+    return local.hour * 60 + local.minute + (local.second + local.microsecond / 1e6) / 60
+
+
 def _summary_zone(
     name: object, zone: tzinfo | None, first: date, day: date, flags: set[str],
 ) -> tzinfo | None:
@@ -252,7 +256,8 @@ def _normalize_sleep(
                 continue
             elapsed_hours = (end - start).total_seconds() / 3600
             asleep = night.get("asleep_hours")
-            if type(asleep) in (int, float) and asleep > elapsed_hours + _SLEEP_ROUNDING_HOURS:
+            maximum_hours = elapsed_hours + _SLEEP_ROUNDING_HOURS + _SLEEP_FLOAT_TOLERANCE
+            if type(asleep) in (int, float) and asleep > maximum_hours:
                 flags.add("invalid_sleep_bounds")
                 continue
         dated_nights.append((wake_date, start, end, night))
@@ -276,8 +281,7 @@ def _normalize_sleep(
                 del values["awake"]
                 flags.add("invalid_sleep_value")
             for key, timestamp in (("night_start_min", start), ("night_end_min", end)):
-                local = timestamp.astimezone(zone)
-                values[key] = local.hour * 60 + local.minute + (local.second + local.microsecond / 1e6) / 60
+                values[key] = _clock_minutes(timestamp.astimezone(zone))
         if values:
             rows.setdefault(night_date, {}).update(values)
 

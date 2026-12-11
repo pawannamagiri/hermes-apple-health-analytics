@@ -12,7 +12,8 @@ from .mobile import (
     _daily_analytics, _lookback, _midnight, _wanted_metrics, _with_sleep_goal,
 )
 from .normalize import (
-    _SERIES, _activity_code, _normalize_sessions, _normalize_workouts, _number, _sleep_stages, _timestamp,
+    _SERIES, _SLEEP_FLOAT_TOLERANCE, _SLEEP_ROUNDING_HOURS, _activity_code, _clock_minutes,
+    _normalize_sessions, _normalize_workouts, _number, _sleep_stages, _timestamp,
 )
 
 
@@ -155,7 +156,27 @@ def _daily_rows(response, query, metrics, rows, flags):
                 rows.setdefault(day, {})[metric] = number
 
 
-def _sleep_rows(response, query, rows, flags):
+def _sleep_clocks(entry, day, zone, cutoff, asleep):
+    start = _timestamp(entry.get("bedtime"))
+    end = _timestamp(entry.get("wake_time"))
+    if start is None or end is None or end > cutoff or asleep is None or asleep <= 0:
+        return None
+    elapsed = end - start
+    if (
+        not timedelta(0) < elapsed <= timedelta(hours=24)
+        or asleep > elapsed.total_seconds() / 3600 + _SLEEP_ROUNDING_HOURS + _SLEEP_FLOAT_TOLERANCE
+    ):
+        return None
+    try:
+        local_start, local_end = start.astimezone(zone), end.astimezone(zone)
+    except (ValueError, OverflowError):
+        return None
+    if local_end.date() != day:
+        return None
+    return {"night_start_min": _clock_minutes(local_start), "night_end_min": _clock_minutes(local_end)}
+
+
+def _sleep_rows(response, query, rows, flags, *, zone, cutoff, include_timing):
     nights = _dated_rows(response, "nights", "night_ending", query, flags)
     if response.get("unit") != "min":
         flags.add("invalid_sleep_unit")
@@ -183,6 +204,12 @@ def _sleep_rows(response, query, rows, flags):
             values.update(_sleep_stages(
                 {f"{stage}_hours": hours[stage] for stage in stages}, hours["asleep"], None, flags,
             ))
+        if include_timing and ("bedtime" in entry or "wake_time" in entry):
+            clocks = _sleep_clocks(entry, day, zone, cutoff, hours["asleep"])
+            if clocks is None:
+                flags.add("invalid_sleep_bounds")
+            else:
+                values.update(clocks)
         measured = {key: value for key, value in values.items() if value is not None}
         if measured:
             rows.setdefault(day, {}).update(measured)
@@ -300,7 +327,9 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
         if action == "daily":
             _daily_rows(response, query, requested, rows, flags)
         elif action == "sleep":
-            _sleep_rows(response, query, rows, flags)
+            _sleep_rows(
+                response, query, rows, flags, zone=device_zone, cutoff=cutoff, include_timing=kind == "sleep",
+            )
         elif kind == "workouts":
             data = _workouts(response, day, device_zone, cutoff, observed)
             flags.update(data["flags"])

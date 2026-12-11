@@ -306,6 +306,49 @@ class MobileTests(unittest.TestCase):
         for metric, value in (("awake_minutes", 30), ("awake_segments", None), ("efficiency_pct", 93.75)):
             self.assertEqual(continuity[metric], {"value": value, "prior_n": 0, "median": None, "delta": None})
 
+    def test_mobile_sleep_timing_uses_existing_summary(self):
+        ctx = Connector(device(["sleep", "steps"]))
+        day = NOW.date()
+        nights = [{
+            "start": f"{day}T07:30:00Z", "end": f"{day}T14:15:00Z", "asleep_hours": 6.5,
+        }]
+        for offset in (*range(1, 14), 28):
+            wake_day = day - timedelta(days=offset)
+            # Local starts alternate between 23:30 and 00:10, with a 23:50 circular mean.
+            start_time = "06:30" if offset % 2 else "07:10"
+            nights.append({
+                "start": f"{wake_day}T{start_time}:00Z", "end": f"{wake_day}T14:30:00Z", "asleep_hours": 7,
+            })
+        ctx.change_receipt = lambda receipt: receipt["result"]["data"].update(sleep={"nights": nights})
+
+        options = {"timezone": "America/Phoenix", "target_hours": 8}
+        sleep = self.run_tool(ctx, kind="sleep", **options)
+        recovery = self.run_tool(ctx, kind="recovery", **options)
+        expected_calls = [
+            ("mobile_devices", {}),
+            ("mobile_health_summary", {
+                "start": "2026-02-08T00:00:00-07:00", "end": "2026-03-09T09:00:00-07:00",
+                "metrics": ["sleep"], "interval": "day", "device_id": DEVICE,
+                "wait_seconds": 15, "notify_when_ready": False,
+            }),
+        ]
+        self.assertEqual(ctx.calls, expected_calls * 2)
+        self.assertEqual(sleep["status"], "ok", sleep)
+        self.assertEqual(recovery["status"], "ok", recovery)
+        self.assertNotIn("timing_baseline_28d", recovery["data"])
+
+        data = sleep["data"]
+        self.assertEqual(data["timing_consistency_14d"], {
+            "unit": "min",
+            "night_start": {"median_change": 40, "pair_n": 13},
+            "night_end": {"median_change": 0, "pair_n": 13},
+        })
+        baseline = data["timing_baseline_28d"]
+        for label, value, mean, delta in (("night_start", 30, 1430, 40), ("night_end", 435, 450, -15)):
+            with self.subTest(label=label):
+                expected = {"value": value, "mean": mean, "prior_n": 14, "delta": delta}
+                self.assertEqual({key: baseline[label][key] for key in expected}, expected)
+
     def test_invalid_sleep_goal_is_scoped_and_validated_before_dispatch(self):
         ctx = Connector(device(["sleep", "workouts"]))
         for goal in (True, "8", None, 3.99, 12.01, float("nan"), float("inf"), -float("inf")):
@@ -520,7 +563,7 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.8.0")
+        self.assertEqual(opted_in["algorithm_version"], "0.9.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])
