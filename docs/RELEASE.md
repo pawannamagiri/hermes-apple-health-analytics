@@ -1,6 +1,7 @@
 # Hermes Apple Health Analytics 1.1.0 (unreleased)
 
 * Conduit users can request heart rate reserve zones, high-intensity minutes and interval load with `strain`, a selected heart rate reference and `use_workout_samples: true`.
+* When several sources record a workout, the plugin selects one qualifying heart rate stream per session. Ambiguous sessions keep their summary results and report why detailed estimates are unavailable.
 * On compatible hosts, detailed overnight SDNN uses individual sleep windows. Both detailed modes can read additional pages when the first 500 readings do not cover the window.
 * The new workout option requires Conduit 0.260.1 or compatible window support. Summary requests, scores, historical comparisons and the response schema version stay unchanged. No settings migration is required.
 

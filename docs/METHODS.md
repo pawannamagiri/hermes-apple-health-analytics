@@ -39,7 +39,7 @@ Conduit can expose individual observations for opt-in overnight SDNN and workout
 
 For detailed reads, require the same device's detailed Heart grant. Check the registered `conduit_health` schema in the dispatching profile for [time windows and pagination](https://github.com/kaishi00/hermes-conduit-notifier/pull/1496). Use local dates covering each interval and an inclusive start and exclusive end in UTC. Conduit accepts whole-second bounds. Round fractional starts up and ends down to keep the request inside the recorded window. Use the original duration for coverage. Only fully contained readings contribute.
 
-A page contains at most 500 records. Keep the query fixed across pages except for the offset. Require the expected next offset, ordered timestamps at the connector's one-second resolution and a stable reported sync. Bound the whole request at 64 sample pages. Discard the result on inconsistent paging, multiple identified sources or access changes. The sync check cannot guarantee a transactional snapshot across calls.
+A page contains at most 500 records. Keep the query fixed across pages except for the offset. Require the expected next offset, ordered timestamps at the connector's one-second resolution and a stable reported sync. Bound the whole request at 64 sample pages. Discard the result on inconsistent paging or access changes. Overnight SDNN rejects multiple identified sources. Workout heart rate uses the per-session selection below. The sync check cannot guarantee a transactional snapshot across calls.
 
 Both workout summaries and cardiovascular load use the same activity labels. In [Conduit's activity mapping](https://github.com/kaishi00/hermes-conduit/blob/193cef9f6d2e74a4aa1f065d66f3c3ed40eeca33/Conduit/Health/HealthKitSource.swift#L874-L912), `strength_training` specifically means traditional strength training and `hiit` means high-intensity interval training. Conduit encodes some sports as `other_` followed by a HealthKit activity code. Code [4 is badminton](https://app.unpkg.com/@kingstinct/react-native-healthkit@15.1.0/files/src/generated/healthkit-schema.json). The adapter maps `other_4` only for Conduit. Unrecognized codes and free text produce a null label. The label has no weight in scoring.
 
@@ -206,9 +206,22 @@ Two sessions with the same duration and mean heart rate receive identical estima
 
 Algorithm 1.1.0 adds an independent elapsed-time estimate under `data.cardio_load.intervals`. It requires `use_workout_samples: true` on a Conduit strain request, the reference R and M above, and explicit workout bounds. Only workouts starting on D are eligible for detailed reads. The summary comparison still uses workout averages for all 28 dates. Keeping these series separate avoids introducing an artificial change on the first day with detailed data.
 
+Group fully contained readings by exact, case-sensitive source label within each workout across all pages. Treat missing and blank labels as one unknown group. These labels can identify a recording app and do not establish sensor identity. The plugin keeps labels in memory and reports only group counts and the selection rule. Assess coverage, reading count and heart rate validity independently for each group. Never fill gaps in one group with readings from another.
+
+| Available streams | `selection_method` |
+|---|---|
+| One group, including a wholly unlabeled stream | `single_source`, subject to the usual quality checks |
+| Several groups, with a qualifying exact match to the workout's nonblank label | `workout_source_match` |
+| No qualifying match and exactly one qualifying group, with a known label | `only_eligible_source` |
+| No reliable choice | `null`, with a reason and no interval estimate |
+
+`source_count` counts groups and `excluded_sources` counts those left out. With multiple groups, `no_eligible_source` means all failed the checks. `ambiguous_sources` means several qualified without a match, or the only qualifying group was unlabeled and could contain readings from several devices. Both cases preserve the summary load and activity percentile. A session without an interval estimate prevents an interval total for the day.
+
+For example, suppose one stream covers 85% of a session and another covers 99%. Both pass the other checks. If the workout label matches the first stream, the calculation uses its 85% coverage. If neither matches, the result is ambiguous.
+
 Use a reading's start time as its observation time. Collapse equal times to the median bpm. For each adjacent pair separated by at most 30 seconds, allocate half of the elapsed minutes to each endpoint. Do not fill larger gaps or extend the first or last reading to a workout boundary. Coverage equals allocated time divided by the elapsed workout duration. Require at least three distinct observation times and 80% coverage. These are conservative engineering choices. They cannot establish that the sensor captured every short burst.
 
-For each endpoint compute x = max(0, (H − R) / (M − R)). A reading above M invalidates the session estimate. Sum minutes by the following [ACSM relative intensity bands](https://doi.org/10.1249/MSS.0b013e318213fefb) using heart rate reserve. These bands can differ from zones based on maximum heart rate or individual laboratory thresholds.
+For each endpoint compute x = max(0, (H − R) / (M − R)). A reading above M or above the workout's reported peak disqualifies its stream. Sum minutes by the following [ACSM relative intensity bands](https://doi.org/10.1249/MSS.0b013e318213fefb) using heart rate reserve. These bands can differ from zones based on maximum heart rate or individual laboratory thresholds.
 
 | Band | Reserve fraction |
 |---|---|

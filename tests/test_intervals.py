@@ -43,6 +43,9 @@ class WorkoutIntervalsTests(unittest.TestCase):
             "load": 0.42,
             "reason": None,
             "elapsed_differs_from_active": False,
+            "source_count": 1,
+            "excluded_sources": 0,
+            "selection_method": "single_source",
         }])
         self.assertEqual(result["total"], 0.42)
         self.assertIsNone(result["reason"])
@@ -178,6 +181,76 @@ class WorkoutIntervalsTests(unittest.TestCase):
                 self.assertIsNone(item["load"])
                 json.dumps(item, allow_nan=False)
 
+    def test_one_group_preserves_legacy_scores_and_failures(self):
+        for points in ([(0, 120), (30, 120), (60, 120)], [(0, 120), (30, 181), (60, 120)], []):
+            with self.subTest(points=points):
+                readings = samples(points)
+                legacy = workout_intervals([workout()], [readings], 60, 180)
+                for source in ("", "Synthetic Watch"):
+                    self.assertEqual(workout_intervals([workout()], [{source: readings}], 60, 180), legacy)
+
+    def test_exact_workout_source_wins_at_shared_starts_in_either_order(self):
+        sources = [
+            ("Synthetic Watch", samples([(0, 132), (30, 132), (60, 132)])),
+            ("Synthetic Strap", samples([(0, 96), (30, 96), (60, 96)])),
+        ]
+        session = workout(_workout_source="Synthetic Watch")
+        result = workout_intervals([session], [dict(sources)], 60, 180)
+        self.assertEqual(result, workout_intervals([session], [dict(reversed(sources))], 60, 180))
+        item = result["items"][0]
+        self.assertEqual(item["observed_n"], 3)
+        self.assertEqual(item["zone_minutes"], [0.0, 0.0, 0.0, 1.0, 0.0])
+        self.assertEqual(item["load"], 0.6)
+        self.assertEqual(item["selection_method"], "workout_source_match")
+        self.assertEqual(item["source_count"], 2)
+        self.assertEqual(item["excluded_sources"], 1)
+        self.assertNotIn("Synthetic", json.dumps(result))
+
+        for label in (None, "synthetic watch", " Synthetic Watch "):
+            with self.subTest(label=label):
+                item = workout_intervals([workout(_workout_source=label)], [dict(sources)], 60, 180)["items"][0]
+                self.assertEqual(item["reason"], "ambiguous_sources")
+
+    def test_only_eligible_source_uses_full_precision_and_all_hr_checks(self):
+        valid = samples([(0, 120), (30, 120), (60, 120)])
+        for invalid in (
+            samples([(0, 120), (24, 120), (48, 120)]),  # Just below 80%.
+            samples([(0, 120), (0, 120), (30, 120)]),
+            samples([(0, 120), (30, 301), (60, 120)]),
+            samples([(0, 120), (30, 181), (60, 120)]),
+            samples([(0, 120), (30, 141), (60, 120)]),  # Above the reported peak.
+        ):
+            with self.subTest(invalid=invalid):
+                session = workout(60.000001, _workout_source="Watch", peak_heart_rate_bpm=140)
+                result = workout_intervals([session], [{"Watch": invalid, "Strap": valid}], 60, 180)
+                item = result["items"][0]
+                self.assertIsNone(item["reason"])
+                self.assertEqual(item["load"], 0.5)
+                self.assertEqual(item["selection_method"], "only_eligible_source")
+                self.assertEqual(item["source_count"], 2)
+                self.assertEqual(item["excluded_sources"], 1)
+
+    def test_unresolved_sources_withhold_reading_statistics(self):
+        valid = samples([(0, 120), (30, 120), (60, 120)])
+        first_half = samples([(0, 120), (15, 120), (30, 120)])
+        second_half = samples([(30, 120), (45, 120), (60, 120)])
+        for batch, reason in (
+            ({"Watch": first_half, "Strap": second_half}, "no_eligible_source"),
+            ({"Watch": first_half, "": valid}, "ambiguous_sources"),
+            ({"Watch": valid, "": valid}, "ambiguous_sources"),
+        ):
+            with self.subTest(batch=batch):
+                result = workout_intervals([workout(_workout_source="")], [batch], 60, 180)
+                item = result["items"][0]
+                self.assertEqual(item["reason"], reason)
+                self.assertEqual(item["elapsed_minutes"], 1.0)
+                self.assertEqual(item["source_count"], 2)
+                self.assertEqual(item["excluded_sources"], 2)
+                for field in ("observed_n", "covered_minutes", "coverage", "zone_minutes",
+                              "high_intensity_minutes", "load", "selection_method"):
+                    self.assertIsNone(item[field], field)
+                self.assertIsNone(result["total"])
+
     def test_partial_and_empty_totals_and_item_order(self):
         later = START + timedelta(hours=2)
         sessions = [workout(), workout(start=later, activity_type="cycling")]
@@ -194,6 +267,15 @@ class WorkoutIntervalsTests(unittest.TestCase):
         complete = workout_intervals(sessions, [good, samples(full, start=later)], 60, 180)
         self.assertEqual(complete["total"], 1.0)
         self.assertIsNone(complete["reason"])
+
+        later_readings = samples(full, start=later)
+        ambiguous = {"Watch": later_readings, "Strap": later_readings}
+        partial = workout_intervals(sessions, [{"Watch": good}, ambiguous], 60, 180)
+        self.assertEqual(partial["items"][0], complete["items"][0])
+        self.assertEqual(partial["items"][1]["reason"], "ambiguous_sources")
+        self.assertIsNone(partial["total"])
+        self.assertEqual(partial["reason"], "unscored_workouts")
+        self.assertEqual(partial["confidence"], "limited")
 
         empty = workout_intervals([], [], 60, 180)
         self.assertEqual(empty["items"], [])

@@ -402,10 +402,12 @@ def _overnight_sample_dates(windows, zone):
     yield {"from": first.isoformat(), "to": last.isoformat()}
 
 
-def _read_window_samples(ctx, session_id, device, synced, windows, zone, metric):
+def _read_window_samples(ctx, session_id, device, synced, windows, zone, metric, *, group_by_source=False):
     def read(dates, **options):
         return _read(ctx, session_id, "samples", device, synced, dates, metrics=[metric], **options)
 
+    if group_by_source:
+        return samples._read_grouped_windows(read, windows, zone, metric)
     return samples.read_windows(read, windows, zone, metric)
 
 
@@ -639,7 +641,9 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
             intervals["reason"] = reason
         else:
             windows = [(item["start"], item["end"]) for item in target]
-            readings = _read_window_samples(ctx, session_id, device, synced, windows, device_zone, "heart_rate")
+            readings = _read_window_samples(
+                ctx, session_id, device, synced, windows, device_zone, "heart_rate", group_by_source=True,
+            )
             read_heart_rate = True
             intervals = workout_intervals(target, readings, resting, max_hr, curve)
 

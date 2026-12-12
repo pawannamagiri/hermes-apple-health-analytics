@@ -408,7 +408,7 @@ def _normalize_sessions(
     raw, first, day, zone, cutoff, flags, *, total=None, limit=_WORKOUT_LIMIT,
     truncated=False, maybe_truncated=True, adapt=None, session_window=None, preserve_bounds_for=None,
 ):
-    """Collect summary inputs and optionally keep explicit UTC bounds for one date."""
+    """Collect summary inputs and optionally keep UTC bounds and sources for one date."""
     complete = truncated is False
     if truncated is True:
         flags.add("workouts_truncated")
@@ -454,12 +454,13 @@ def _normalize_sessions(
             complete = False
             continue
         explicit_bounds = local_day == preserve_bounds_for and "end" in entry
-        intervals.append((start, end, local_day, workout, explicit_bounds))
+        source = entry.get("source") if explicit_bounds else None
+        intervals.append((start, end, local_day, workout, explicit_bounds, source))
 
     sessions, latest_end = {}, None
     bounded = []
     intervals.sort(key=lambda interval: interval[:2])
-    for index, (start, end, local_day, workout, explicit_bounds) in enumerate(intervals):
+    for index, (start, end, local_day, workout, explicit_bounds, source) in enumerate(intervals):
         following = intervals[index + 1] if index + 1 < len(intervals) else None
         if following is not None and (start, end) == following[:2]:
             flags.add("duplicate_workout_interval")
@@ -477,12 +478,14 @@ def _normalize_sessions(
             flags.update(item_flags)
             sessions.setdefault(local_day, []).append(item)
             if explicit_bounds and elapsed <= timedelta(days=1) and item["duration_minutes"]:
-                bounded.append((item, start, end, "invalid_workout_heart_rate" in item_flags))
+                bounded.append((item, start, end, "invalid_workout_heart_rate" in item_flags, source))
     if complete:
-        for item, start, end, invalid_heart_rate in bounded:
+        for item, start, end, invalid_heart_rate, source in bounded:
             item.update(start=start, end=end)
             if invalid_heart_rate:
                 item["_invalid_workout_heart_rate"] = True
+            if isinstance(source, str) and source.strip():
+                item["_workout_source"] = source
     return sessions, complete
 
 

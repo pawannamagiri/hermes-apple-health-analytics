@@ -120,6 +120,27 @@ def read_windows(
     round inward to whole UTC seconds. Samples that end beyond the original
     window are omitted.
     """
+    batches = _read_windows(read, windows, zone, metric, group_by_source=False)
+    return [[sample for sample, _ in batch] for batch in batches]
+
+
+def _read_grouped_windows(
+    read: Callable[..., dict], windows: list[tuple[datetime, datetime]], zone: tzinfo, metric: str,
+) -> list[dict[str, list[_Sample]]]:
+    """Keep private source groups separate within each workout window."""
+    results = []
+    for batch in _read_windows(read, windows, zone, metric, group_by_source=True):
+        groups = {}
+        for sample, source in batch:
+            groups.setdefault(source, []).append(sample)
+        results.append(groups)
+    return results
+
+
+def _read_windows(
+    read: Callable[..., dict], windows: list[tuple[datetime, datetime]], zone: tzinfo, metric: str,
+    *, group_by_source: bool,
+) -> list[list[tuple[_Sample, str]]]:
     if not isinstance(windows, list) or not isinstance(zone, tzinfo) or not isinstance(metric, str) or metric not in _UNITS:
         raise AnalyticsError("invalid_arguments")
     if len(windows) > _PAGE_LIMIT:
@@ -158,22 +179,24 @@ def read_windows(
                 if start_second < previous_second:
                     raise AnalyticsError("invalid_response")
                 previous_second = start_second
-                if source:
+                if group_by_source:
+                    source = source if source.strip() else ""
+                elif source:
                     if query_source and source != query_source:
                         raise AnalyticsError("samples_unavailable", "unavailable")
                     query_source = source
-                page.append(sample)
+                page.append((sample, source))
 
-            page_key = tuple(page)
+            page_key = tuple(page) if group_by_source else tuple(sample for sample, _ in page)
             if page_key in seen_pages:
                 raise AnalyticsError("invalid_response")
             seen_pages.add(page_key)
-            samples.extend(sample for sample in page if sample[1] <= window_end)
+            samples.extend(reading for reading in page if reading[0][1] <= window_end)
             if not more:
                 break
             offset += _PAGE_SIZE
             options["sample_offset"] = offset
         # Conduit orders ties by internal ID. Restore precise start order across pages.
-        samples.sort(key=lambda sample: sample[0])
+        samples.sort(key=lambda reading: reading[0][0])
         results.append(samples)
     return results

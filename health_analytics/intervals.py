@@ -23,7 +23,9 @@ _HIGH_INTENSITY_MIN_ZONE_INDEX = 3
 
 def workout_intervals(
     sessions: list[dict],
-    readings: list[list[tuple[datetime, datetime, float]]],
+    readings: list[
+        list[tuple[datetime, datetime, float]] | dict[str, list[tuple[datetime, datetime, float]]]
+    ],
     resting_hr: float | None,
     max_hr: float | None,
     trimp_curve: str | None = None,
@@ -34,6 +36,8 @@ def workout_intervals(
     BPM at a shared start. Zone minutes follow the ordered HRR fraction cuts,
     with equality assigned to the higher zone. The load integrates endpoint
     values by the trapezoidal rule. Estimates can include time spent paused.
+    Each workout uses one source. With several sources, an eligible exact
+    workout source match takes precedence, followed by a sole eligible named source.
     """
     if trimp_curve is not None and (not isinstance(trimp_curve, str) or trimp_curve not in _CURVES):
         raise ValueError(f"Unknown TRIMP curve: {trimp_curve!r}")
@@ -43,8 +47,8 @@ def workout_intervals(
     if resting_hr is None or max_hr is None or not 0 < resting_hr < max_hr <= _MAX_HEART_RATE_BPM:
         resting_hr = max_hr = None
     items = [
-        _workout_item(session, samples, resting_hr, max_hr, curve)
-        for session, samples in zip(sessions, readings, strict=True)
+        _select_workout_item(session, batch, resting_hr, max_hr, curve)
+        for session, batch in zip(sessions, readings, strict=True)
     ]
     loads = [item["load"] for item in items if item["load"] is not None]
     total = None
@@ -71,6 +75,45 @@ def workout_intervals(
             "active_duration_tolerance_seconds": _DURATION_TOLERANCE_SECONDS,
         },
     })
+
+
+def _select_workout_item(session, batch, resting_hr, max_hr, curve):
+    sources = batch if isinstance(batch, dict) else {"": batch}
+    source_count = len(sources)
+    if source_count <= 1:
+        samples = next(iter(sources.values()), [])
+        item = _workout_item(session, samples, resting_hr, max_hr, curve)
+        selection_method = "single_source" if source_count else None
+    else:
+        eligible = {}
+        for source, samples in sources.items():
+            item = _workout_item(session, samples, resting_hr, max_hr, curve)
+            if item["reason"] is None:
+                eligible[source] = item
+
+        workout_source = session.get("_workout_source")
+        if isinstance(workout_source, str) and workout_source.strip() and workout_source in eligible:
+            item = eligible[workout_source]
+            selection_method = "workout_source_match"
+        elif len(eligible) == 1 and "" not in eligible:
+            item = next(iter(eligible.values()))
+            selection_method = "only_eligible_source"
+        else:
+            item = _workout_item(session, [], resting_hr, max_hr, curve)
+            item.update(
+                observed_n=None,
+                covered_minutes=None,
+                coverage=None,
+                reason="ambiguous_sources" if eligible else "no_eligible_source",
+            )
+            selection_method = None
+
+    item.update(
+        source_count=source_count,
+        excluded_sources=source_count - int(selection_method is not None),
+        selection_method=selection_method,
+    )
+    return item
 
 
 def _workout_item(session, samples, resting_hr, max_hr, curve):

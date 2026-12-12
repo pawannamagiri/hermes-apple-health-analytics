@@ -841,6 +841,8 @@ class ConduitTests(unittest.TestCase):
         from health_analytics.intervals import workout_intervals
 
         ctx = workout_sample_conduit(resting=60.00004)
+        cycling, _, running = ctx.responses["workouts"]["workouts"]
+        cycling["source"], running["source"] = " \t", "private source"
         baseline = self.apply(ctx, "strain", max_hr_bpm=190, use_workout_samples=False)
         self.assert_actions(ctx, "overview", "daily", "workouts", "overview")
         ctx.calls.clear()
@@ -857,8 +859,13 @@ class ConduitTests(unittest.TestCase):
                          [(DAY.isoformat(), DAY.isoformat(), ["heart_rate"])] * 3)
         self.assertEqual(result["provenance"]["metrics"], ["resting_heart_rate", "workouts", "heart_rate"])
         self.assertEqual(score.call_args.args[2], 60.00004)
-        self.assertEqual([item["activity_type"] for item in score.call_args.args[0]], ["running", "cycling"])
-        self.assertEqual([len(batch) for batch in score.call_args.args[1]], [600, 80])
+        sessions, batches = score.call_args.args[:2]
+        self.assertEqual([item["activity_type"] for item in sessions], ["running", "cycling"])
+        self.assertEqual(sessions[0]["_workout_source"], "private source")
+        self.assertNotIn("_workout_source", sessions[1])
+        self.assertEqual([{source: len(rows) for source, rows in batch.items()} for batch in batches], [
+            {"private source": 600}, {"private source": 80},
+        ])
         data = deepcopy(result["data"])
         intervals = data["cardio_load"].pop("intervals")
         self.assertEqual(data, baseline["data"])
@@ -866,8 +873,54 @@ class ConduitTests(unittest.TestCase):
         self.assertIsNone(intervals["reason"])
         self.assertGreater(intervals["total"], 0)
         self.assertEqual(len(intervals["items"]), 2)
-        for key in ("start", "end"):
+        for key in ("start", "end", "_workout_source"):
             self.assertNotIn(f'"{key}"', json.dumps(result["data"]))
+
+    def test_strain_intervals_matches_an_exact_source_or_reports_ambiguity(self):
+        ctx = workout_sample_conduit()
+        ctx.overview["devices"][0]["categories_shared"].append("activity")
+        daily = ctx.responses["daily"]
+        daily["units"].update(exercise_time="min", active_energy="kcal")
+        for entry in daily["days"]:
+            entry["exercise_time"] = 20
+        daily["days"].append({"date": DAY.isoformat(), "exercise_time": 40})
+        cycling = ctx.responses["workouts"]["workouts"][0]
+        cycling_page = list(ctx.responses["samples"].values())[-1]
+        watch, strap = " Synthetic Watch ", " Synthetic Strap "
+        for reading in cycling_page["samples"]:
+            reading["source"] = watch
+        options = {"max_hr_bpm": 190, "trimp_curve": "banister_female"}
+        summary = self.longitudinal(ctx, "strain", day=DAY, **options)["data"]
+        self.assertEqual(summary["score"], 100)
+        with patch(WINDOW_SUPPORT, return_value=True):
+            single = self.longitudinal(ctx, "strain", day=DAY, use_workout_samples=True, **options)
+            cycling_page["samples"] = [
+                row for reading in cycling_page["samples"] for row in (reading, dict(reading, source=strap, value=138))
+            ]
+            cycling["source"] = watch
+            matched = self.longitudinal(ctx, "strain", day=DAY, use_workout_samples=True, **options)
+            cycling["source"] = watch.lower()
+            ambiguous = self.longitudinal(ctx, "strain", day=DAY, use_workout_samples=True, **options)
+
+        for result in (single, matched, ambiguous):
+            self.assertEqual(result["status"], "ok", result)
+            for private in (watch, strap, watch.lower(), "_workout_source"):
+                self.assertNotIn(private, json.dumps(result))
+        single_intervals, matched_intervals, ambiguous_intervals = [
+            result["data"]["cardio_load"].pop("intervals") for result in (single, matched, ambiguous)
+        ]
+        self.assertEqual(matched["data"], summary)
+        self.assertEqual(ambiguous["data"], summary)
+        running, cycling = single_intervals["items"]
+        self.assertEqual(matched_intervals, dict(single_intervals, items=[running, dict(
+            cycling, selection_method="workout_source_match", source_count=2, excluded_sources=1,
+        )]))
+        self.assertEqual(ambiguous_intervals["items"][0], running)
+        item = ambiguous_intervals["items"][1]
+        self.assertEqual((item["reason"], item["selection_method"], item["source_count"], item["excluded_sources"]),
+                         ("ambiguous_sources", None, 2, 2))
+        self.assertIsNone(ambiguous_intervals["total"])
+        self.assertIn("workout_intervals_unavailable", ambiguous["evidence"]["limitations"])
 
     def test_strain_intervals_assigns_decimal_resting_median_boundary_to_higher_zone(self):
         ctx = workout_sample_conduit()

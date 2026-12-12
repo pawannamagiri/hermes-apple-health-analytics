@@ -205,6 +205,8 @@ With [Conduit 0.260.1](https://github.com/kaishi00/hermes-conduit-notifier/pull/
 
 Read `data.cardio_load.intervals` for the workouts that started on that local date. Each session reports coverage, minutes in five heart rate reserve bands and minutes at or above 60% of reserve. The interval load uses reserve-weighted minutes by default. Selecting a `trimp_curve` applies the chosen weighting to the individual readings.
 
+When several apps record heart rate, the plugin evaluates each stream separately for each workout. It prefers a qualifying stream with the same source label as the workout. Otherwise it uses a stream only when there is one clear choice. Check `source_count`, `selection_method` and `excluded_sources` on each interval item. If the choice is ambiguous, the strain score and workout summary remain available when their own inputs qualify. Source names stay private.
+
 Check coverage before comparing sessions. The estimate needs at least three distinct observation times and 80% coverage. Gaps longer than 30 seconds are excluded, and pauses may contribute. A null interval load means the plugin could not estimate it reliably. Keep this estimate separate from the summary load, which uses the active duration and average heart rate. Neither the activity percentile nor the weekly comparison uses the interval result. [See the calculation and a worked example](docs/METHODS.md#workout-intervals).
 
 Mobile and older Conduit versions still support summary load. Omit `use_workout_samples` for that calculation. If you see `sample_windows_unavailable` after updating Conduit, reload the relevant Hermes process so it sees the new tool parameters. For `workout_samples_unavailable`, check detailed Heart sharing on the device that recorded the workout.

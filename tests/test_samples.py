@@ -5,7 +5,7 @@ from unittest.mock import Mock, call, patch
 from zoneinfo import ZoneInfo
 
 from health_analytics.mobile import AnalyticsError
-from health_analytics.samples import read_windows, supports_windows
+from health_analytics.samples import _read_grouped_windows, read_windows, supports_windows
 
 
 HR = "heart_rate"
@@ -188,6 +188,41 @@ class WindowSampleTests(unittest.TestCase):
         self.assertEqual(first_query.args, third_query.args)
         self.assertEqual(second_query.kwargs, {**first_query.kwargs, "sample_offset": 500})
         self.assertEqual(third_query.kwargs, {**first_query.kwargs, "sample_offset": 1000})
+
+    def test_groups_paged_readings_by_exact_source_and_window(self):
+        earlier = START + timedelta(microseconds=250_000)
+        later = START + timedelta(microseconds=750_000)
+        watch, other_case, padded = "Synthetic Watch", "synthetic watch", " Synthetic Watch "
+        first = [reading(later, source=watch)] * 500
+        second = [reading(later, source=other_case)] * 500
+        read = Mock(side_effect=[
+            full_page(first), full_page(second, offset=500), page([
+                reading(earlier, source=watch), reading(earlier, source=padded),
+                reading(earlier), reading(later, source=" \t"),
+                reading(later, END + timedelta(seconds=1), source="outside"),
+            ]),
+            page([reading(END, source=other_case)]),
+        ])
+        windows = [WINDOW, (END, END + timedelta(minutes=1)), (END, END + timedelta(microseconds=1))]
+
+        self.assertEqual(_read_grouped_windows(read, windows, ZONE, HR), [
+            {
+                watch: [(earlier, earlier, 70), *[(later, later, 70)] * 500],
+                other_case: [(later, later, 70)] * 500,
+                padded: [(earlier, earlier, 70)],
+                "": [(earlier, earlier, 70), (later, later, 70)],
+            },
+            {other_case: [(END, END, 70)]},
+            {},
+        ])
+        self.assertEqual([query.kwargs.get("sample_offset") for query in read.call_args_list], [None, 500, 1000, None])
+
+    def test_grouped_reader_still_rejects_repeated_pages(self):
+        first = [reading(source="synthetic watch")] * 500
+        repeated = [{**row, "id": "ignored synthetic identifier"} for row in first]
+        read = Mock(side_effect=[full_page(first), page(repeated)])
+        with self.assertRaisesRegex(AnalyticsError, "^invalid_response$"):
+            _read_grouped_windows(read, [WINDOW], ZONE, HR)
 
     def test_rejects_malformed_pagination(self):
         first = full_page()
