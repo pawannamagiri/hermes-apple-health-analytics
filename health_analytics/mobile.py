@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "1.0.0"
+ALGORITHM_VERSION = "1.1.0"
 DAY = timedelta(days=1)
 HOUR = timedelta(hours=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
@@ -107,6 +107,14 @@ TOOL_SCHEMA = {
                 "type": "boolean",
                 "description": "For strain or balance. Set to true to use this profile's configured observed peak heart rate as a provisional maximum for cardio load. Omit max_hr_bpm.",
             },
+            "use_workout_samples": {
+                "type": "boolean",
+                "description": (
+                    "For strain only, with Conduit 0.260.1 or a Conduit build that supports workout sample windows. "
+                    "Set to true only after the user explicitly opts in to reading detailed workout heart rate. "
+                    "Requires max_hr_bpm or use_profile_peak set to true."
+                ),
+            },
             "trimp_curve": {
                 "type": "string", "enum": list(TRIMP_CURVES),
                 "description": "Optional Banister TRIMP curve with max_hr_bpm or use_profile_peak set to true. Use only when explicitly selected.",
@@ -201,6 +209,12 @@ def _validate(args):
     has_max_hr = "max_hr_bpm" in args
     if has_max_hr and (kind not in CARDIO_LOAD_KINDS or use_profile_peak or not _valid_max_hr(args["max_hr_bpm"])):
         raise AnalyticsError("invalid_arguments")
+    if "use_workout_samples" in args:
+        use_workout_samples = args["use_workout_samples"]
+        if kind != "strain" or type(use_workout_samples) is not bool or (
+            use_workout_samples and not (has_max_hr or use_profile_peak)
+        ):
+            raise AnalyticsError("invalid_arguments")
     if "trimp_curve" in args and (
         not (has_max_hr or use_profile_peak) or args["trimp_curve"] not in TRIMP_CURVES
     ):
@@ -604,7 +618,7 @@ def _apply(ctx, args, envelope, source, session_id):
             args = _with_profile_peak(ctx, args)
         apply_conduit(ctx, args, envelope, zone, day, now, session_id)
         return
-    if args.get("use_hrv_samples"):
+    if args.get("use_hrv_samples") or args.get("use_workout_samples"):
         raise AnalyticsError("invalid_arguments")
 
     today = now.astimezone(zone).date()

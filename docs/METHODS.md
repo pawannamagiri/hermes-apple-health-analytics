@@ -1,4 +1,4 @@
-# Methods and limitations · algorithm 1.0.0
+# Methods and limitations · algorithm 1.1.0
 
 These are descriptive estimates for adults. All weights, stability floors, fallback values, windows and coverage thresholds below are engineering decisions. The references support the choice of signals or describe their limitations. They do not validate this score scale. No diagnostic thresholds, population percentiles, medication guidance or training prescriptions are implied.
 
@@ -35,7 +35,11 @@ Hermes Mobile returns at most 60 workouts. A missing list has unknown count. A r
 
 [Conduit](https://github.com/kaishi00/hermes-conduit-notifier) exposes inclusive local dates and a last-sync time. Its daily activity totals include `exercise_time` in minutes. Discrete readings use the daily `avg` field. The adapter maps `count/min` to bpm or breaths/min according to the metric, `mL/(kg*min)` to mL/kg/min and `degC` to °C. The nightly key `night_ending` already identifies the wake day. Divide stage, asleep, awake and in-bed minutes by 60 for scoring. The date alone cannot establish a night's start and end clocks.
 
-Conduit can expose additional categories and raw samples. Only the explicit overnight SDNN option uses individual observations. A field in a connector's supported vocabulary does not guarantee measurements exist. In particular, the presence of a separate RMSSD identifier cannot turn an SDNN series into RMSSD. The two paths never pool observations. Their rounding, update times and sleep grouping can differ even when the data originated on the same iPhone.
+Conduit can expose individual observations for opt-in overnight SDNN and workout heart rate. A field in a connector's supported vocabulary does not guarantee measurements exist. In particular, the presence of a separate RMSSD identifier cannot turn an SDNN series into RMSSD. The two paths never pool observations. Their rounding, update times and sleep grouping can differ even when the data originated on the same iPhone.
+
+For detailed reads, require the same device's detailed Heart grant. Check the registered `conduit_health` schema in the dispatching profile for [time windows and pagination](https://github.com/kaishi00/hermes-conduit-notifier/pull/1496). Use local dates covering each interval and an inclusive start and exclusive end in UTC. Conduit accepts whole-second bounds. Round fractional starts up and ends down to keep the request inside the recorded window. Use the original duration for coverage. Only fully contained readings contribute.
+
+A page contains at most 500 records. Keep the query fixed across pages except for the offset. Require the expected next offset, ordered timestamps at the connector's one-second resolution and a stable reported sync. Bound the whole request at 64 sample pages. Discard the result on inconsistent paging, multiple identified sources or access changes. The sync check cannot guarantee a transactional snapshot across calls.
 
 Both workout summaries and cardiovascular load use the same activity labels. In [Conduit's activity mapping](https://github.com/kaishi00/hermes-conduit/blob/193cef9f6d2e74a4aa1f065d66f3c3ed40eeca33/Conduit/Health/HealthKitSource.swift#L874-L912), `strength_training` specifically means traditional strength training and `hiit` means high-intensity interval training. Conduit encodes some sports as `other_` followed by a HealthKit activity code. Code [4 is badminton](https://app.unpkg.com/@kingstinct/react-native-healthkit@15.1.0/files/src/generated/healthkit-schema.json). The adapter maps `other_4` only for Conduit. Unrecognized codes and free text produce a null label. The label has no weight in scoring.
 
@@ -131,7 +135,7 @@ Version 0.11.0 adds `overnight` for a local wake date D. It needs one usable nig
 
 * **Heart rate** uses the equally weighted mean of complete local hourly averages inside the night. Require at least four observed hours and 75% of eligible hours. This repeats the night calculation used for the dip without needing the preceding waking interval. [Apple resting heart rate](https://developer.apple.com/documentation/healthkit/hkquantitytypeidentifier/restingheartrate) is a separate estimate based on periods of rest.
 * **HRV** uses the median of hourly SDNN averages in complete hours, or the median of individual SDNN readings when explicitly selected. Require at least three observations spanning both halves of the interval. Use the observation midpoint to assign halves. Starting in 1.0.0, require the first and last midpoints to be at least one quarter of the recording window apart. This guards against three readings clustered around the midpoint. Apply the same rule to prior nights. Accept finite positive values up to 1,000 ms. Never mix aggregation methods within a comparison.
-* **Detailed SDNN** requires Conduit detailed Heart access and `use_hrv_samples: true`. Request each contiguous range of dates intersecting usable nights separately. Each response must be complete and contain at most 500 records, including any daytime readings. Reject truncated responses and multiple identified overnight recording sources. Missing source labels limit the ability to detect a change of device. Use only fully contained recordings lasting 45–75 seconds. This tolerance groups roughly one-minute recordings to improve comparability. Overlapping qualifying readings invalidate that night's HRV. A median of short recordings cannot reconstruct SDNN over the entire night. [Recording duration affects HRV interpretation](https://pmc.ncbi.nlm.nih.gov/articles/PMC7082649/).
+* **Detailed SDNN** requires Conduit detailed Heart access and `use_hrv_samples: true`. Request each usable night separately on hosts with window support. On older hosts use contiguous ranges of dates intersecting usable nights, with at most 500 records per response including daytime readings. Reject incomplete results and multiple identified overnight recording sources. Missing source labels limit the ability to detect a change of device. Use only fully contained recordings lasting 45–75 seconds. This tolerance groups roughly one-minute recordings to improve comparability. Overlapping qualifying readings invalidate that night's HRV. A median of short recordings cannot reconstruct SDNN over the entire night. [Recording duration affects HRV interpretation](https://pmc.ncbi.nlm.nih.gov/articles/PMC7082649/).
 * **Personal reference** uses a separate median for each metric across D−28 through D−1 on Conduit. Give each eligible night equal weight. With at least 14 prior nights, report the median and, if the current value is available, the current value minus that median. Mobile uses one request for D and the preceding calendar day to capture overnight boundaries. Its hourly limit precludes this baseline in one request. The plugin stores no readings between calls.
 
 Both the recorded start date of each detailed reading and its date in the synced device zone must fall within the requested dates. Travel can make readings unavailable. The duration, spread and coverage checks are engineering choices. [Research on nocturnal training responses](https://pubmed.ncbi.nlm.nih.gov/35894977/) used measures including log RMSSD and high-frequency power. Those results do not validate scoring a handful of SDNN readings. Neither overnight comparison changes the daily recovery score. The same observations may already contribute to daily summaries.
@@ -197,6 +201,28 @@ The first measure is a descriptive intensity-weighted duration. The other two us
 Assign sessions to their local start date. Compare the sum for D−6 through D with the sum for D−27 through D−7 divided by three. The difference is recent minus previous weekly load. A partial day stays partial. Empty periods and periods containing an unscorable session have no total. Truncated or ambiguous lists can hide sessions or double count work, so the tool suppresses aggregate loads in those cases. Even an apparently complete list describes only recorded sessions. It cannot establish whether a day without workouts was a rest day.
 
 Two sessions with the same duration and mean heart rate receive identical estimates even if one had repeated intervals. Summary data cannot recover [time in heart rate zones](https://pmc.ncbi.nlm.nih.gov/articles/PMC6135970/) or verify continuous sensor coverage. Strength work can produce substantial muscular fatigue at modest heart rates. These results cannot establish a safe training dose or recovery time.
+
+### Workout intervals
+
+Algorithm 1.1.0 adds an independent elapsed-time estimate under `data.cardio_load.intervals`. It requires `use_workout_samples: true` on a Conduit strain request, the reference R and M above, and explicit workout bounds. Only workouts starting on D are eligible for detailed reads. The summary comparison still uses workout averages for all 28 dates. Keeping these series separate avoids introducing an artificial change on the first day with detailed data.
+
+Use a reading's start time as its observation time. Collapse equal times to the median bpm. For each adjacent pair separated by at most 30 seconds, allocate half of the elapsed minutes to each endpoint. Do not fill larger gaps or extend the first or last reading to a workout boundary. Coverage equals allocated time divided by the elapsed workout duration. Require at least three distinct observation times and 80% coverage. These are conservative engineering choices. They cannot establish that the sensor captured every short burst.
+
+For each endpoint compute x = max(0, (H − R) / (M − R)). A reading above M invalidates the session estimate. Sum minutes by the following [ACSM relative intensity bands](https://doi.org/10.1249/MSS.0b013e318213fefb) using heart rate reserve. These bands can differ from zones based on maximum heart rate or individual laboratory thresholds.
+
+| Band | Reserve fraction |
+|---|---|
+| Very light | 0 to below 0.30 |
+| Light | 0.30 to below 0.40 |
+| Moderate | 0.40 to below 0.60 |
+| Vigorous | 0.60 to below 0.90 |
+| Near maximal | 0.90 to 1 inclusive |
+
+High-intensity minutes combine the last two bands. For endpoint weight w in minutes, sum w × x, or w × x × a × exp(b × x) using the selected coefficients above. This trapezoidal integration of a Banister-style intensity function is an adaptation of the session-mean method. The exponential weighting makes intensity variation matter. The plugin never scales the integrated load to cover missing time. The day total requires a complete list and a usable estimate for every session.
+
+For a synthetic 60-second session with R = 60 and M = 180 bpm, readings of 120, 150 and 120 bpm at seconds 0, 25 and 50 cover 50 seconds (83.33%). The middle reading receives 25 seconds and the two outer readings together receive 25 seconds. The result is 25 seconds moderate, 25 seconds vigorous and (25 × 0.5 + 25 × 0.75) / 60 = 0.5208 HRR-min. The final 10 seconds have no estimate.
+
+The sampled window can include pauses. `elapsed_differs_from_active` marks a difference greater than 30 seconds. An elapsed-time estimate and an active-duration estimate should never be added. Heart rate can lag brief efforts, and [irregular movement can affect optical heart rate readings](https://support.apple.com/en-us/105002). Heart rate alone cannot estimate mechanical work or muscular fatigue.
 
 ## History
 

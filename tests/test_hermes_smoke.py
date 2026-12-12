@@ -1,4 +1,4 @@
-"""Exercise native Hermes discovery and dispatch with a synthetic connector."""
+"""Exercise native Hermes discovery and dispatch with synthetic connectors."""
 
 import importlib.util
 import json
@@ -13,6 +13,7 @@ import unittest
 
 PLUGIN = "hermes-apple-health-analytics"
 CONNECTOR = "hermes-mobile-app-connector"
+CONDUIT = "conduit_push"
 
 # Run after the child's working directory and environment have been isolated.
 DISPATCH_SOURCE = '''\
@@ -28,7 +29,8 @@ strain = registry.dispatch("health_analytics", {
     "kind": "strain", "date": "2026-01-31", "timezone": "UTC",
     "max_hr_bpm": 190, "trimp_curve": "banister_male",
 })
-print(json.dumps([get_plugin_manager().list_plugins(), trend, strain]))
+windows = registry.dispatch("conduit_health", {})
+print(json.dumps([get_plugin_manager().list_plugins(), trend, strain, windows]))
 '''
 
 # The connector's receipt echoes only the health query, excluding transport options.
@@ -102,9 +104,29 @@ def register(ctx):
         )
 '''
 
+CONDUIT_SOURCE = '''\
+import json
+from health_analytics.samples import supports_windows
+
+
+def register(ctx):
+    def probe(args):
+        return json.dumps({"supports_windows": supports_windows(ctx)})
+
+    ctx.register_tool(
+        name="conduit_health", toolset="conduit", handler=probe,
+        schema={"name": "conduit_health", "description": "Synthetic Conduit sample window schema",
+                "parameters": {"type": "object", "properties": {
+                    "sample_start": {"type": "string"},
+                    "sample_end": {"type": "string"},
+                    "sample_offset": {"type": "integer"},
+                }}},
+    )
+'''
+
 
 class HermesSmokeTest(unittest.TestCase):
-    def test_discovers_and_dispatches_steps_trend_and_strain(self):
+    def test_discovers_and_dispatches_mobile_and_probes_conduit_schema(self):
         hermes = importlib.util.find_spec("hermes_cli")
         if hermes is None:
             self.skipTest("Run with Hermes's Python to exercise native plugin discovery")
@@ -129,8 +151,17 @@ class HermesSmokeTest(unittest.TestCase):
                 encoding="utf-8",
             )
             (connector / "__init__.py").write_text(CONNECTOR_SOURCE, encoding="utf-8")
+            conduit = plugins / CONDUIT
+            conduit.mkdir()
+            (conduit / "plugin.yaml").write_text(
+                f'name: {CONDUIT}\nversion: "0.260.1"\nkind: standalone\n'
+                'description: Synthetic Conduit for the smoke test.\n'
+                'provides_tools: [conduit_health]\n',
+                encoding="utf-8",
+            )
+            (conduit / "__init__.py").write_text(CONDUIT_SOURCE, encoding="utf-8")
             (home / "config.yaml").write_text(
-                f"plugins:\n  enabled: [{PLUGIN}, {CONNECTOR}]\n", encoding="utf-8"
+                f"plugins:\n  enabled: [{PLUGIN}, {CONNECTOR}, {CONDUIT}]\n", encoding="utf-8"
             )
             env = {
                 "HOME": directory,
@@ -139,7 +170,7 @@ class HermesSmokeTest(unittest.TestCase):
                 "HERMES_BUNDLED_PLUGINS": str(home / "no-bundled-plugins"),
                 "PATH": os.defpath,
                 "PYTHONNOUSERSITE": "1",
-                "PYTHONPATH": str(Path(hermes.origin).resolve().parents[1]),
+                "PYTHONPATH": os.pathsep.join((str(Path(hermes.origin).resolve().parents[1]), str(plugin))),
             }
             if "SYSTEMROOT" in os.environ:
                 env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
@@ -149,9 +180,9 @@ class HermesSmokeTest(unittest.TestCase):
             )
             self.assertEqual(child.returncode, 0, child.stderr + child.stdout)
 
-        plugins, raw, raw_strain = json.loads(child.stdout)
+        plugins, raw, raw_strain, raw_windows = json.loads(child.stdout)
         discovered = {plugin["name"]: plugin for plugin in plugins}
-        for name, version in ((PLUGIN, "1.0.0"), (CONNECTOR, "2.0.3")):
+        for name, version in ((PLUGIN, "1.1.0"), (CONNECTOR, "2.0.3"), (CONDUIT, "0.260.1")):
             self.assertIn(name, discovered)
             self.assertEqual(discovered[name]["version"], version)
             self.assertEqual(discovered[name]["source"], "user")
@@ -162,7 +193,7 @@ class HermesSmokeTest(unittest.TestCase):
         result = json.loads(raw)
         self.assertEqual(raw, json.dumps(result, separators=(",", ":"), allow_nan=False))
         self.assertEqual(result["status"], "ok", result)
-        self.assertEqual(result["algorithm_version"], "1.0.0")
+        self.assertEqual(result["algorithm_version"], "1.1.0")
         self.assertEqual(result["provenance"]["observed_at"], "2026-02-01T00:00:00+00:00")
         data = result["data"]
         self.assertEqual(data["metric"], "steps")
@@ -177,6 +208,7 @@ class HermesSmokeTest(unittest.TestCase):
         self.assertEqual(load["method"], "banister_male")
         self.assertEqual(load["total"], 25.0723)
         self.assertNotIn("synthetic workout source", raw_strain)
+        self.assertEqual(json.loads(raw_windows), {"supports_windows": True})
 
 
 if __name__ == "__main__":

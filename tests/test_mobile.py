@@ -704,6 +704,41 @@ class MobileTests(unittest.TestCase):
         self.assertEqual(apply.call_args.args[1], args)
         self.assertEqual(mobile._lookback(args, ()), 28)
 
+    def test_workout_sample_opt_in_never_calls_mobile(self):
+        ctx = Connector(device(["workouts", "resting_heart_rate", "heart_rate"]))
+        for reference in ({"max_hr_bpm": 190}, {"use_profile_peak": True}):
+            with self.subTest(reference=reference):
+                result = self.run_tool(ctx, kind="strain", use_workout_samples=True, **reference)
+                self.assertEqual((result["status"], result["code"]), ("error", "invalid_arguments"))
+        self.assertEqual(ctx.calls, [])
+
+    def test_conduit_forwards_workout_sample_opt_in_and_does_not_inject_default(self):
+        ctx = Connector()
+        ctx.settings.update(source="conduit", observed_peak_hr_bpm=180)
+        schema = mobile.TOOL_SCHEMA["parameters"]
+        self.assertEqual(schema["properties"]["use_workout_samples"]["type"], "boolean")
+        self.assertNotIn("default", schema["properties"]["use_workout_samples"])
+        self.assertNotIn("use_workout_samples", schema["required"])
+        cases = (
+            ({}, {}),
+            ({"use_workout_samples": False}, {}),
+            ({"use_workout_samples": True, "max_hr_bpm": 190}, {}),
+            ({"use_workout_samples": True, "use_profile_peak": True}, {"max_hr_bpm": 180}),
+        )
+        with (
+            patch("health_analytics.conduit.apply_conduit") as apply,
+            patch("health_analytics.conduit._authorize") as authorize,
+        ):
+            for options, resolved in cases:
+                with self.subTest(options=options):
+                    args = {"kind": "strain", **options}
+                    result = self.run_tool(ctx, **args)
+                    self.assertNotIn("code", result)
+                    self.assertEqual(apply.call_args.args[1], {**args, **resolved})
+        authorize.assert_called_once_with(ctx, None)
+        self.assertEqual(apply.call_count, len(cases))
+        self.assertEqual(ctx.calls, [])
+
     def test_refuses_inconsistent_receipts_before_processing_payload(self):
         changes = {
             "id": lambda receipt: receipt.update(id="b4602b485b014413a6e2abdca74d20e8"),
@@ -859,12 +894,13 @@ class MobileTests(unittest.TestCase):
         with patch.object(ctx, "get_config", wraps=ctx.get_config) as config:
             default = self.run_tool(ctx, kind="strain", timezone="UTC")
             self.assertEqual(ctx.saved_query["metrics"], volume)
-            disabled = self.run_tool(ctx, kind="strain", timezone="UTC", use_profile_peak=False)
-            self.assertEqual(ctx.saved_query["metrics"], volume)
-            self.assertEqual(default, disabled)
+            for opt_in in ("use_profile_peak", "use_workout_samples"):
+                disabled = self.run_tool(ctx, kind="strain", timezone="UTC", **{opt_in: False})
+                self.assertEqual(ctx.saved_query["metrics"], volume)
+                self.assertEqual(default, disabled)
             ctx.calls.clear()
             opted_in = self.run_tool(ctx, kind="strain", timezone="UTC", max_hr_bpm=190)
-        self.assertEqual([call.args[0] for call in config.call_args_list], ["source"] * 3)
+        self.assertEqual([call.args[0] for call in config.call_args_list], ["source"] * 4)
         self.assertEqual(default["data"]["score"], 100)
         self.assertNotIn("cardio_load", default["data"])
 
@@ -873,7 +909,7 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "1.0.0")
+        self.assertEqual(opted_in["algorithm_version"], "1.1.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
         self.assertEqual(opted_in["quality_flags"], ["partial_day_bucket"])
@@ -1203,6 +1239,12 @@ class MobileTests(unittest.TestCase):
             {"kind": "strain", "use_profile_peak": True, "trimp_curve": "automatic"},
             {"kind": "strain", "use_profile_peak": False, "trimp_curve": "banister_male"},
             *({"kind": "strain", "use_profile_peak": opt_in} for opt_in in (1, "true", None)),
+            {"kind": "strain", "use_workout_samples": True},
+            {"kind": "strain", "use_workout_samples": True, "use_profile_peak": False},
+            {"kind": "balance", "use_workout_samples": True, "max_hr_bpm": 190},
+            {"kind": "workouts", "use_workout_samples": False},
+            *({"kind": "strain", "max_hr_bpm": 190, "use_workout_samples": opt_in}
+              for opt_in in (0, 1, "true", None)),
             {"kind": "score_history"}, {"kind": "score_history", "metric": "steps"},
             *({"kind": "score_history", "metric": "sleep", "days": days} for days in (True, 6, 55)),
             {"kind": "score_history", "metric": "sleep", "series": 1},

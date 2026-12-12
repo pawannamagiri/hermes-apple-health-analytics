@@ -61,7 +61,7 @@ Conduit requires a main conversation with a session ID. The plugin refuses deleg
 | `overnight` | Sleep, heart rate and HRV when available | Mean overnight heart rate, median SDNN, coverage and Conduit personal baselines |
 | `recovery` | Resting heart rate, HRV, sleep. Add respiratory rate and wrist temperature with `include_vitals: true` | Relative autonomic score, signal weights, baselines, differences and sleep context |
 | `vitals` | Respiratory rate and wrist temperature, or just the selected metric | Daily values, prior medians, quartiles, differences and coverage |
-| `strain` | Exercise minutes, active energy. A request using `max_hr_bpm` or `use_profile_peak: true` also reads workouts and resting heart rate | Personal activity-volume rank, optional cardiovascular load by workout and a 7 vs 21 day comparison |
+| `strain` | Exercise minutes, active energy. A selected heart rate reference adds workouts and resting heart rate. Detailed workout readings require a separate Conduit opt-in | Activity-volume rank, optional workout load, 7 vs 21 day comparison and optional heart rate zones |
 | `workouts` | Workouts | Sessions starting that day, duration, mean/peak HR and effort × minutes when available |
 | `trend` | One metric | Distribution, coverage and change between first and last thirds, optional observed daily points |
 | `patterns` | Sleep, exercise minutes | Weekend vs weekday sleep, duration variability and associations with the next sleep duration and efficiency |
@@ -195,6 +195,20 @@ The usual 0–100 activity percentile stays in `data.score`. The separate `data.
 - For a Banister training impulse estimate in arbitrary units, also specify `trimp_curve` as `banister_male` or `banister_female`. These select two published coefficient sets. Choose a curve explicitly and keep it consistent across comparisons. The plugin never infers one.
 - A missing or unreliable input can leave a session or group total null. Check the coverage and quality flags. Compare like units and references. Workout averages cannot establish time spent in heart rate zones or the muscular load of lifting.
 
+### Estimate time in heart rate zones
+
+With [Conduit 0.260.1](https://github.com/kaishi00/hermes-conduit-notifier/pull/1496) or a compatible later version, share **Workouts** and **Heart** on the same device and enable detailed Heart readings. Ask Hermes to use detailed heart rate readings for workouts on a specific date. Supply your maximum heart rate or ask to use your saved peak. This example uses synthetic values.
+
+```json
+{"kind":"strain","date":"2026-01-31","max_hr_bpm":185,"use_workout_samples":true}
+```
+
+Read `data.cardio_load.intervals` for the workouts that started on that local date. Each session reports coverage, minutes in five heart rate reserve bands and minutes at or above 60% of reserve. The interval load uses reserve-weighted minutes by default. Selecting a `trimp_curve` applies the chosen weighting to the individual readings.
+
+Check coverage before comparing sessions. The estimate needs at least three distinct observation times and 80% coverage. Gaps longer than 30 seconds are excluded, and pauses may contribute. A null interval load means the plugin could not estimate it reliably. Keep this estimate separate from the summary load, which uses the active duration and average heart rate. Neither the activity percentile nor the weekly comparison uses the interval result. [See the calculation and a worked example](docs/METHODS.md#workout-intervals).
+
+Mobile and older Conduit versions still support summary load. Omit `use_workout_samples` for that calculation. If you see `sample_windows_unavailable` after updating Conduit, reload the relevant Hermes process so it sees the new tool parameters. For `workout_samples_unavailable`, check detailed Heart sharing on the device that recorded the workout.
+
 ### Use an observed peak as a provisional reference
 
 If you only have a workout peak, you can choose to use it for a provisional estimate. In a private profile, run `hermes plugins config hermes-apple-health-analytics` and set `observed_peak_hr_bpm` to the observed whole number in bpm (60–250). There is no default. To use it, ask Hermes for cardiovascular load using your saved peak.
@@ -215,7 +229,7 @@ Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart
 
 ## Read the contract
 
-Schema version 1 and algorithm version 1.0.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 1.1.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
 
 For a successful call, check `evidence.availability` (`available`, `partial` or `unavailable`), `limitations` and any `score_basis`. These describe the inputs. For example, `opposing_signals` means a middle recovery score can hide contrasting HRV and resting heart rate contributions. `data.quality.leave_one_out_points` shows how the score would change without each input. `sleep_below_target` flags short sleep separately.
 
@@ -230,11 +244,11 @@ A daily sleep request uses 28 prior dates with a saved or explicit base goal and
 
 `score_history` includes seven prior nights for a fixed sleep goal, 35 for an automatic goal or 28 prior dates for other scores. The longest sleep history spans 90 dates on Mobile. `changes` compares 42 dates, with an extra leading date for Mobile sleep. `balance` uses 56 dates for exercise or 57 for cardiovascular load, including baseline dates. Mobile can return workouts across that shared range. The calculation uses only the 28 exposure dates. Conduit restricts the workout read to those dates.
 
-The default source calls only `mobile_devices`, `mobile_health_summary` and `mobile_request_result` through Hermes. It intersects categories with current grants and checks returned access again. The optional source calls only `conduit_health` for its permission and freshness overview and relevant daily, hourly, sleep or workout summaries. It rechecks the overview before returning results. That overview includes metadata about other shared categories, which the plugin discards.
+The default source calls only `mobile_devices`, `mobile_health_summary` and `mobile_request_result` through Hermes. It intersects categories with current grants and checks returned access again. The optional source calls only `conduit_health` for its permission and freshness overview, relevant summaries and any explicitly requested samples. It rechecks the overview before returning results. That overview includes metadata about other shared categories, which the plugin discards.
 
 `heart_rate_dip` and `overnight` request hourly heart rate. For the dip, Mobile requests up to three calendar days to include the start of the previous night. Conduit requests two nights and hourly summaries for their two wake dates. For `overnight`, Mobile requests up to two calendar days. Conduit reads sleep summaries for the requested night and 28 prior wake dates, then hourly summaries for dates covering usable nights.
 
-`use_hrv_samples: true` permits separate Conduit reads of individual SDNN records only for calendar dates that intersect usable nights. Conduit 0.254.1 filters by date, so responses can include daytime readings on those dates. The plugin filters in memory and returns aggregates and coverage only. It never requests individual heartbeats, and ordinary sleep and recovery calls never request SDNN samples.
+Individual observations require detailed Heart sharing and an explicit request. With window support, `use_hrv_samples: true` on `overnight` requests SDNN readings within eligible sleep windows. Older Conduit versions use calendar dates and can include daytime readings, which the plugin discards. On `strain`, `use_workout_samples: true` requires window support and requests heart rate only inside eligible workouts on the chosen date. Ordinary requests use summaries. Raw readings stay out of the tool result.
 
 Conduit retains synced data under its own sharing controls. The adapter rejects reported cross-profile reads. Conduit currently indicates another profile's ownership in a text note, and its individual read responses lack a stable profile identifier. **For strict isolation, turn off Conduit's “Share with this host's other profiles” setting** and use the profile directly paired for Health.
 

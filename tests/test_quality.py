@@ -144,6 +144,31 @@ class QualityTests(TestCase):
                     expected["score_basis"] = [metric]
                 self.assertEqual(envelope["evidence"], expected)
 
+    def test_strain_evidence_includes_workout_interval_availability(self):
+        metric = "exercise_minutes"
+        cases = (
+            (50, 12, None, "partial", ["workout_intervals_unavailable"]),
+            (None, 12, None, "partial", ["volume_score_unavailable", "workout_intervals_unavailable"]),
+            (None, None, None, "unavailable", ["unavailable_data", "workout_intervals_unavailable"]),
+            (None, None, 0, "partial", ["volume_score_unavailable"]),
+            (50, None, 13.5, "available", []),
+        )
+        for score, total, interval_total, availability, limitations in cases:
+            with self.subTest(score=score, total=total, interval_total=interval_total):
+                envelope = {"kind": "strain", "data": {
+                    "score": score, "metric": metric,
+                    "cardio_load": {"total": total, "intervals": {
+                        "total": interval_total,
+                        "reason": "insufficient_coverage" if interval_total is None else None,
+                        "items": [],
+                    }},
+                }}
+                attach_quality(envelope)
+                expected = {"availability": availability, "limitations": limitations}
+                if score is not None:
+                    expected["score_basis"] = [metric]
+                self.assertEqual(envelope["evidence"], expected)
+
     def test_envelope_evidence_is_additive_and_uses_objective_codes(self):
         hrv, rhr = RECOVERY_SIGNALS
         rows = {ago(offset): {rhr: 60} for offset in range(15)}

@@ -19,7 +19,7 @@ maintainer: pawannamagiri
 tier: community
 category: tools
 requires_hermes: ">=0.23.6"
-version: "1.0.0"
+version: "1.1.0"
 docs_url: https://github.com/pawannamagiri/hermes-apple-health-analytics#readme
 platforms: []
 capabilities:
@@ -31,8 +31,8 @@ capabilities:
 
 ## Suggested PR disclosure
 
-The release adds closed-day score histories, sustained changes and exercise or recorded workout load paired with next-day recovery. Historical requests include enough prior observations to reconstruct their baselines. The longest Mobile sleep history uses 90 calendar dates. No historical score cache is created. A score history uses the current goal setting when one is configured. Only explicit cardiovascular load requests use the optional maximum heart rate reference.
+This release adds opt-in workout heart rate zones and interval load on Conduit. Compatible connectors can now restrict detailed reads to individual workouts or sleep intervals and return additional pages. Historical requests still use summaries. The longest Mobile sleep history uses 90 calendar dates. No historical score cache is created.
 
-Hermes Apple Health Analytics is a headless community plugin. It registers one tool and one bundled skill. It calculates deterministic, nonclinical estimates in memory. By default it reads the active profile's device permissions, requests relevant shared health categories and can retrieve a pending request through Hermes Mobile. A profile may explicitly select the Conduit tool instead. That path reads the device overview and selected daily, hourly, sleep or workout summaries from the existing Conduit sync. Only an explicit overnight request with `use_hrv_samples: true` and detailed Heart sharing permits a date-bounded read of individual SDNN records. This can include daytime records. The plugin filters them in memory and returns only aggregates. Each connector has independent consent and storage. The plugin never combines sources or writes Health records.
+Hermes Apple Health Analytics is a headless community plugin. It registers one tool and one bundled skill. It calculates deterministic, nonclinical estimates in memory. By default it reads the active profile's device permissions, requests relevant shared health categories and can retrieve a pending request through Hermes Mobile. A profile may explicitly select the Conduit tool instead. That path reads the device overview and selected daily, hourly, sleep or workout summaries from the existing Conduit sync. Individual readings require detailed Heart sharing and explicit opt-in. `use_hrv_samples` on overnight requests reads SDNN for eligible nights. Older connectors may also include daytime records. `use_workout_samples` on strain requests requires time-window support and reads heart rate within selected workouts. The plugin filters samples in memory and returns only aggregates. Each connector has independent consent and storage. The plugin never combines sources or writes Health records.
 
 The connector may send a wake request to its configured relay and keep its own request and result records. The analytics tool returns sensitive measurements, estimates and metadata to the Hermes session, where the model provider, history, logging and delivery settings apply. Hermes stores an optional sleep goal and an optional observed heart rate peak in the profile's plain-text settings. Results include the selected target or peak when used. Neither value goes to the connector. The plugin adds no network clients, data store, credentials, shell commands, telemetry, background jobs, self-updates, UI or Python dependencies. The formulas are independent and have no clinical or WHOOP-equivalence validation.
