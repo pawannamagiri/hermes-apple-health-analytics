@@ -242,6 +242,10 @@ Calculations run in memory. The plugin adds no database, credential handling, ne
 
 **Derived measurements and scores are sensitive.** Hermes can send tool results to the configured model provider and retain them in sessions, logs, tracing or backups. Use a trusted profile, model and delivery channel. The [connector](https://github.com/NousResearch/hermes-official-plugins/tree/49283ed8d9b2e96918cc732e631fa49234dfacbb/hermes-mobile-app-connector) maintains its own profile-scoped device queue, can contact its configured wake relay and prunes request arguments and results after 24 hours. Chat history can persist longer. This plugin cannot enforce deletion elsewhere or restrict independent use of other enabled tools.
 
+## Maintainer and contributions
+
+[@pawannamagiri](https://github.com/pawannamagiri) maintains Hermes Apple Health Analytics. See the [contribution guide](CONTRIBUTING.md) for how to report a bug, test a change with synthetic data and open a pull request.
+
 ## Develop and review
 
 Use Python 3.11+ with IANA time-zone data. All committed test inputs are synthetic.
