@@ -14,14 +14,6 @@ This plugin supports Apple Health only. Hermes Mobile on Android uses Health Con
 
 **These are nonclinical estimates for adults.** The scores are independent of WHOOP. A score of 80 is neither a probability nor a medical assessment. See [Methods](docs/METHODS.md) for equations, evidence and limitations.
 
-## Example conversations
-
-These browser screenshots show sample conversations in the Hermes History export. The plugin calculated the numbers from synthetic measurements. The replies illustrate how a client can explain the JSON results. Select either screenshot to enlarge it.
-
-| Daily strain | Cardio fitness over 90 days |
-| --- | --- |
-| [![Hermes compares 51 exercise minutes with a 28-day median of 32½ minutes and explains an activity score of 80.4.](docs/screenshots/strain-web.png)](docs/screenshots/strain-web.png) | [![Hermes compares the first and last 30 days of estimated VO₂ max, with medians of 41.3 and 43.3 mL/kg/min.](docs/screenshots/fitness-web.png)](docs/screenshots/fitness-web.png) |
-
 ## Set up in a private profile
 
 1. Use Hermes Agent with the official `hermes-mobile-app-connector` 2.0.3 or compatible, enabled in the same profile. This release targets Hermes ≥0.23.6 and has been exercised on Hermes 0.23.6 and 1.0.1. If missing, install the connector with `hermes plugins install hermes-mobile-app-connector`.
