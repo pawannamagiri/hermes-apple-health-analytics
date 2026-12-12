@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 
-PLUGIN = "hermes-health-analytics"
+PLUGIN = "hermes-apple-health-analytics"
 CONNECTOR = "hermes-mobile-app-connector"
 
 # Run after the child's working directory and environment have been isolated.

@@ -5,6 +5,8 @@ description: Use health_analytics for sleep scores, overnight HRV, heart rate an
 
 Use this skill only for a user's own requested health analysis in a private context. The profile uses either the official Hermes Mobile connector (default) or explicitly selected Conduit summaries. Both require the relevant Health categories shared with that profile. Respect device and platform permissions. Never switch sources, inspect storage, request write access or route around an unavailable tool.
 
+Use Apple Health data only. Hermes Mobile on Android uses Health Connect, which this plugin does not support. Health Connect's RMSSD and Apple Health's SDNN are different HRV measures. Never convert between them. See [Android Health Connect data types](https://developer.android.com/health-and-fitness/health-connect/data-types) and [Apple HealthKit SDNN](https://developer.apple.com/documentation/healthkit/hkquantitytypeidentifier/heartratevariabilitysdnn).
+
 Call `health_analytics` directly. Choose one `kind` and the minimum scope.
 
 - `sleep` returns sleep ending on `date`, its score, timing consistency and target. For last night use the local wake date. `shortfall_7d` adds gross deficits across observed nights. `sleep_debt_7d` offsets deficits with above-target hours and floors the net at zero. Each night is compared with its own target. Net debt is null unless all seven consecutive nights ending on `date` have positive recorded sleep.
@@ -37,4 +39,4 @@ For Mobile `pending`, repeat the same tool with the returned `request_id`, origi
 
 Check `evidence.availability`, `limitations` and `score_basis` when present. For recovery, inspect `opposing_signals`, `sleep_below_target` and `data.quality.leave_one_out_points` before interpreting a score near 50.
 
-Check status, observation time, partial flag, coverage, quality flags, missing values and effective component weights. Null means unknown. A score is a heuristic estimate. Use SDNN for Apple Health HRV, never convert to RMSSD. Distinguish relative activity volume from cardiovascular or muscular load. Do not infer physiological stress, fitness age, diagnoses, recovery time, causal effects or WHOOP equivalence.
+Check status, observation time, partial flag, coverage, quality flags, missing values and effective component weights. Null means unknown. A score is a heuristic estimate. Distinguish relative activity volume from cardiovascular or muscular load. Do not infer physiological stress, fitness age, diagnoses, recovery time, causal effects or WHOOP equivalence.

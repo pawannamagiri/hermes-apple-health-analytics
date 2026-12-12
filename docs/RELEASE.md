@@ -1,4 +1,4 @@
-# Hermes Health Analytics 1.0.0
+# Hermes Apple Health Analytics 1.0.0
 
 This release adds three questions to the existing `health_analytics` tool. Each works with shared summaries and a completed local end date.
 
@@ -11,6 +11,8 @@ The response schema stays at version 1. Successful results include evidence limi
 ## Installation and upgrades
 
 Use the [installation guide](../README.md#set-up-in-a-private-profile) with a clean release tree. Verify the archive checksum against the release publisher's value. Choose one existing connector per profile. No database migration or additional Python package is needed.
+
+If you installed the pre-release under `hermes-health-analytics`, disable that ID and move the old plugin directory outside the discovery path. In the profile's `config.yaml`, rename the key under `plugins.entries` to `hermes-apple-health-analytics` to carry over any saved settings. Install the release under the new ID and enable only that copy. Reload plugins and start a new session.
 
 For a manual upgrade, stop or disable the plugin in the intended profile. Move the previous plugin directory outside the discovery path. Install the reviewed files into a new directory, preserve the profile settings and start a new session. Keep the previous directory until the new version is verified. To roll back, restore the previous directory and reload the plugin. A catalog installation follows the pinned version selected by Hermes.
 

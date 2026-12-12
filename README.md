@@ -1,8 +1,10 @@
-# Hermes Health Analytics
+# Hermes Apple Health Analytics
 
 Ask Hermes how last night's sleep compares with your usual nights, whether higher exercise volume tends to precede lower recovery scores, or how your recorded fitness has changed over 90 days. This standalone Python plugin calculates the numbers on the Hermes host and returns versioned JSON through one tool, `health_analytics`.
 
 By default it reads Apple Health data through the official [Hermes Mobile connector](https://hermesagent.com/marketplace/hermes-mobile-app-connector). Profiles already using [Hermes Conduit](https://github.com/kaishi00/hermes-conduit-notifier) can explicitly select their synced summaries instead. No particular watch, data export, new server, API key or extra Python package is required. Available measurements depend on the phone, sources and permissions.
+
+This plugin supports Apple Health only. Hermes Mobile on Android uses Health Connect, which this plugin does not support. Health Connect's RMSSD and Apple Health's SDNN are different measures of heart rate variability (HRV). See [Android Health Connect data types](https://developer.android.com/health-and-fitness/health-connect/data-types) and [Apple HealthKit SDNN](https://developer.apple.com/documentation/healthkit/hkquantitytypeidentifier/heartratevariabilitysdnn).
 
 **These are nonclinical estimates for adults.** The scores are independent of WHOOP. A score of 80 is neither a probability nor a medical assessment. See [Methods](docs/METHODS.md) for equations, evidence and limitations.
 
@@ -14,28 +16,28 @@ By default it reads Apple Health data through the official [Hermes Mobile connec
 
 ```sh
 export HERMES_HOME="$HOME/.hermes"
-dest="$HERMES_HOME/plugins/hermes-health-analytics"
+dest="$HERMES_HOME/plugins/hermes-apple-health-analytics"
 test -d "$HERMES_HOME" &&
   mkdir -p "$HERMES_HOME/plugins" &&
   mkdir "$dest" &&
   cp -R plugin.yaml __init__.py health_analytics skills LICENSE "$dest/" &&
-  hermes plugins enable hermes-health-analytics
+  hermes plugins enable hermes-apple-health-analytics
 ```
 
-For a public GitHub release, use `hermes plugins install OWNER/hermes-health-analytics --ref FULL_COMMIT_SHA --enable` with the published owner and reviewed 40-character commit. After catalog acceptance, the shorter command is `hermes plugins install hermes-health-analytics`.
+For a public GitHub release, use `hermes plugins install pawannamagiri/hermes-apple-health-analytics --ref FULL_COMMIT_SHA --enable`. Replace `FULL_COMMIT_SHA` with the reviewed 40-character commit. After catalog acceptance, the shorter command is `hermes plugins install hermes-apple-health-analytics`.
 
-4. Check that `mobile_device` is enabled for the intended private surface in `hermes tools`. Start a new session. The bundled skill is `hermes-health-analytics:analytics`. Ask “Use health_analytics for my sleep score last night. Which inputs were missing?” or “Compare my estimated VO₂ max over the last 90 days.”
+4. Check that `mobile_device` is enabled for the intended private surface in `hermes tools`. Start a new session. The bundled skill is `hermes-apple-health-analytics:analytics`. Ask “Use health_analytics for my sleep score last night. Which inputs were missing?” or “Compare my estimated VO₂ max over the last 90 days.”
 
-To stop using the tool, run `hermes plugins disable hermes-health-analytics` and start a new session. Revoke sharing separately in the selected phone app. Disabling this plugin leaves the connector and its other tools available.
+To stop using the tool, run `hermes plugins disable hermes-apple-health-analytics` and start a new session. Revoke sharing separately in the selected phone app. Disabling this plugin leaves the connector and its other tools available.
 
 ### Optional Conduit source
 
-If you already sync Apple Health to this profile through Conduit, you can analyze the last sync while your phone is offline. Use Hermes 1.0.1 with `conduit_push` enabled and the `conduit` toolset available in the private session. In place of steps 1 and 2, enable Health sharing in Conduit for that same profile. After installation, run `hermes plugins config hermes-health-analytics` in a terminal and set Source to `conduit`. You can also merge this setting into the profile's `config.yaml`, preserving other entries.
+If you already sync Apple Health to this profile through Conduit, you can analyze the last sync while your phone is offline. Use Hermes 1.0.1 with `conduit_push` enabled and the `conduit` toolset available in the private session. In place of steps 1 and 2, enable Health sharing in Conduit for that same profile. After installation, run `hermes plugins config hermes-apple-health-analytics` in a terminal and set Source to `conduit`. You can also merge this setting into the profile's `config.yaml`, preserving other entries.
 
 ```yaml
 plugins:
   entries:
-    hermes-health-analytics:
+    hermes-apple-health-analytics:
       settings:
         source: conduit
 ```
@@ -79,7 +81,7 @@ Each of these examples is a separate tool request.
 
 - `target_hours` overrides the **base goal** for one sleep, recovery or sleep score history request (4–12 hours). The tool applies any eligible debt adjustment itself. Sleep has zero weight in the recovery score.
 - `trend` and `patterns` accept 7–90 `days` (default 28). Both `trend` and `changes` require a `metric` from `sleep`, `exercise_minutes`, `active_energy`, `steps`, `heart_rate_variability`, `resting_heart_rate`, `respiratory_rate`, `vo2_max` or `wrist_temperature`. Use `series: true` for individual dates in `trend` or `score_history`.
-- With multiple eligible devices, supply the intended `device_id` in a private session. A connector device listing may include other shared categories and device names. Results are never mixed across phones. Select an Apple Health device. Hermes Mobile also serves Android and does not certify the underlying measurement method.
+- With multiple eligible devices, supply the intended `device_id` in a private session. A connector device listing may include other shared categories and device names. Results are never mixed across phones. Select an Apple Health device. The connector does not certify the underlying measurement method.
 
 ### Check changes over time
 
@@ -101,7 +103,7 @@ Use `changes` with a single raw trend metric. Two successive seven-day medians m
 
 ### Save a sleep goal
 
-To use the same goal across sessions, set `sleep_goal_hours` under `plugins.entries.hermes-health-analytics.settings` in the private profile's `config.yaml`. Use a number from 4 to 12 in decimal hours. For example, `sleep_goal_hours: 8.25` means 8 hours 15 minutes. Hermes stores the setting in plain text and includes the goal in sleep, sleep history and recovery results. The plugin does not send it to either connector or sync it with another app.
+To use the same goal across sessions, set `sleep_goal_hours` under `plugins.entries.hermes-apple-health-analytics.settings` in the private profile's `config.yaml`. Use a number from 4 to 12 in decimal hours. For example, `sleep_goal_hours: 8.25` means 8 hours 15 minutes. Hermes stores the setting in plain text and includes the goal in sleep, sleep history and recovery results. The plugin does not send it to either connector or sync it with another app.
 
 Omit `target_hours` to use the saved goal. The returned `target.source` identifies a saved goal as `profile`. Sleep history uses `target_source` and reports the fixed `target_hours`. To restore automatic estimation, remove `sleep_goal_hours`. Historical requests use the current goal across the window. To repeat a calculation after changing your goal, pass the original fixed base goal as `target_hours` with the same observations. Keep the settings unchanged while a Mobile request is pending. Changing goal mode can change the requested dates and require a fresh query.
 
@@ -189,7 +191,7 @@ The usual 0–100 activity percentile stays in `data.score`. The separate `data.
 
 ### Use an observed peak as a provisional reference
 
-If you only have a workout peak, you can choose to use it for a provisional estimate. In a private profile, run `hermes plugins config hermes-health-analytics` and set `observed_peak_hr_bpm` to the observed whole number in bpm (60–250). There is no default. To use it, ask Hermes for cardiovascular load using your saved peak.
+If you only have a workout peak, you can choose to use it for a provisional estimate. In a private profile, run `hermes plugins config hermes-apple-health-analytics` and set `observed_peak_hr_bpm` to the observed whole number in bpm (60–250). There is no default. To use it, ask Hermes for cardiovascular load using your saved peak.
 
 ```json
 {"kind":"strain","use_profile_peak":true}
@@ -199,7 +201,7 @@ A strain result marks `data.cardio_load.reference.max_hr_source` as `profile_obs
 
 If you request a saved peak and none is configured, the tool returns `profile_peak_unavailable`. A configured value outside the integer range gives `invalid_profile_peak`. Neither case sends a health request. When resuming a pending Mobile call, the calculation uses the current setting.
 
-Hermes stores the optional peak in plain text under `plugins.entries.hermes-health-analytics.settings` in the profile's `config.yaml`. The calculation returns the reference in its JSON, which can reach the model and session history. Use a single-person profile. Remove the `observed_peak_hr_bpm` key to clear the saved value. Disabling the plugin leaves settings intact.
+Hermes stores the optional peak in plain text under `plugins.entries.hermes-apple-health-analytics.settings` in the profile's `config.yaml`. The calculation returns the reference in its JSON, which can reach the model and session history. Use a single-person profile. Remove the `observed_peak_hr_bpm` key to clear the saved value. Disabling the plugin leaves settings intact.
 
 ### Read the cardiovascular load fields
 
