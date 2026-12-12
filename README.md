@@ -252,3 +252,7 @@ hermes plugins validate . --install-deps
 ```
 
 With Hermes importable, the suite also discovers the plugin in a temporary home and dispatches a request to a synthetic connector. Without Hermes that test is skipped. The [CI workflow](.github/workflows/ci.yml) runs the lightweight suite and two pinned Hermes integration jobs. See the [release notes and acceptance checks](docs/RELEASE.md) and the [release checklist and catalog template](docs/SUBMISSION.md). Licensed under [MIT](LICENSE).
+
+## Acknowledgements
+
+Inspired by [NOOP](https://github.com/ryanbr/noop) and its open exploration of wearable health analytics. All scoring algorithms are independently implemented for Hermes and Apple Health.
