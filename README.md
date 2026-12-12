@@ -1,5 +1,11 @@
 # Hermes Apple Health Analytics
 
+[![CI](https://github.com/pawannamagiri/hermes-apple-health-analytics/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/pawannamagiri/hermes-apple-health-analytics/actions/workflows/ci.yml)
+[![Release v1.0.0](https://img.shields.io/badge/release-v1.0.0-blue)](https://github.com/pawannamagiri/hermes-apple-health-analytics/tree/v1.0.0)
+[![License MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB)](#develop-and-review)
+[![Hermes 0.23.6+](https://img.shields.io/badge/Hermes-0.23.6%2B-7354AC)](#set-up-in-a-private-profile)
+
 Ask Hermes how last night's sleep compares with your usual nights, whether higher exercise volume tends to precede lower recovery scores, or how your recorded fitness has changed over 90 days. This standalone Python plugin calculates the numbers on the Hermes host and returns versioned JSON through one tool, `health_analytics`.
 
 By default it reads Apple Health data through the official [Hermes Mobile connector](https://hermesagent.com/marketplace/hermes-mobile-app-connector). Profiles already using [Hermes Conduit](https://github.com/kaishi00/hermes-conduit-notifier) can explicitly select their synced summaries instead. No particular watch, data export, new server, API key or extra Python package is required. Available measurements depend on the phone, sources and permissions.
