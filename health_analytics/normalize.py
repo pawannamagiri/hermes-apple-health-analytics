@@ -406,9 +406,9 @@ def _cardio_workout_item(workout: dict, elapsed: timedelta, flags: set[str]) -> 
 
 def _normalize_sessions(
     raw, first, day, zone, cutoff, flags, *, total=None, limit=_WORKOUT_LIMIT,
-    truncated=False, maybe_truncated=True, adapt=None, session_window=None,
+    truncated=False, maybe_truncated=True, adapt=None, session_window=None, preserve_bounds_for=None,
 ):
-    """Validate list completeness and collect starts within the optional scoring window."""
+    """Collect summary inputs and optionally keep UTC bounds and sources for one date."""
     complete = truncated is False
     if truncated is True:
         flags.add("workouts_truncated")
@@ -453,11 +453,14 @@ def _normalize_sessions(
             flags.add("invalid_workout_bounds")
             complete = False
             continue
-        intervals.append((start, end, local_day, workout))
+        explicit_bounds = local_day == preserve_bounds_for and "end" in entry
+        source = entry.get("source") if explicit_bounds else None
+        intervals.append((start, end, local_day, workout, explicit_bounds, source))
 
     sessions, latest_end = {}, None
+    bounded = []
     intervals.sort(key=lambda interval: interval[:2])
-    for index, (start, end, local_day, workout) in enumerate(intervals):
+    for index, (start, end, local_day, workout, explicit_bounds, source) in enumerate(intervals):
         following = intervals[index + 1] if index + 1 < len(intervals) else None
         if following is not None and (start, end) == following[:2]:
             flags.add("duplicate_workout_interval")
@@ -469,7 +472,20 @@ def _normalize_sessions(
             flags.add("overlapping_workouts")
             complete = False
         else:
-            sessions.setdefault(local_day, []).append(_cardio_workout_item(workout, end - start, flags))
+            elapsed = end - start
+            item_flags = set()
+            item = _cardio_workout_item(workout, elapsed, item_flags)
+            flags.update(item_flags)
+            sessions.setdefault(local_day, []).append(item)
+            if explicit_bounds and elapsed <= timedelta(days=1) and item["duration_minutes"]:
+                bounded.append((item, start, end, "invalid_workout_heart_rate" in item_flags, source))
+    if complete:
+        for item, start, end, invalid_heart_rate, source in bounded:
+            item.update(start=start, end=end)
+            if invalid_heart_rate:
+                item["_invalid_workout_heart_rate"] = True
+            if isinstance(source, str) and source.strip():
+                item["_workout_source"] = source
     return sessions, complete
 
 

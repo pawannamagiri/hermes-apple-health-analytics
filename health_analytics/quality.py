@@ -115,7 +115,13 @@ def _daily_evidence(kind, data, metrics, limitations):
         if kind == "strain" and data.get("metric") in _STRAIN_METRICS:
             basis = [data["metric"]]
     if kind == "strain" and "cardio_load" in data:
-        load_available = _numeric(_mapping(data["cardio_load"]).get("total"))
+        load = _mapping(data["cardio_load"])
+        load_available = _numeric(load.get("total"))
+        if "intervals" in load:
+            if _numeric(_mapping(load["intervals"]).get("total")):
+                load_available = True
+            else:
+                limitations.add("workout_intervals_unavailable")
         if available and not load_available:
             limitations.add("cardio_load_unavailable")
         elif load_available and not available:

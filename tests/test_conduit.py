@@ -24,6 +24,7 @@ OVERNIGHT_DAY = date(2026, 3, 7)
 HRV = "heart_rate_variability"
 EARLY_SAMPLE_DATES = ("2026-02-06", "2026-02-07")
 RECENT_SAMPLE_DATES = ("2026-03-05", "2026-03-07")
+WINDOW_SUPPORT = "health_analytics.samples.supports_windows"
 
 
 def device(*categories, **changes):
@@ -71,7 +72,11 @@ class Conduit:
                 dates = {"from": query["from"], "to": query["to"]}
                 content = self.responses[action]
                 if action == "samples":
-                    content = content[query["from"], query["to"]]
+                    if "sample_start" in query:
+                        start, end = sample_window(query)
+                        content = content[start, end, query.get("sample_offset", 0)]
+                    else:
+                        content = content[query["from"], query["to"]]
             response = {
                 "ok": True, "device": selected["name"],
                 "last_sync": selected["last_sync"].split()[0] + " (59 min ago)",
@@ -122,6 +127,48 @@ def overnight_conduit():
             for clock, value in (("00:00", 30), ("03:00", 40), ("05:00", 50))
         ]}
         for first, last in (EARLY_SAMPLE_DATES, RECENT_SAMPLE_DATES)
+    }
+    return ctx
+
+
+def sample_window(query):
+    return tuple(datetime.fromisoformat(query[key]) for key in ("sample_start", "sample_end"))
+
+
+def sample(start, value, metric="heart_rate", duration=timedelta(0)):
+    return {
+        "start": start.isoformat(), "end": (start + duration).isoformat(), "value": value,
+        "metric": metric, "unit": "ms" if metric == HRV else "count/min", "source": "private source",
+    }
+
+
+def workout_sample_conduit(*, day=DAY, resting=60):
+    ctx = Conduit(device("heart", "workouts", detailed_readings=["heart"]))
+    ctx.responses["daily"] = {
+        "units": {"resting_heart_rate": "count/min"},
+        "days": [
+            {"date": (day - timedelta(days=offset)).isoformat(), "resting_heart_rate": {"avg": resting}}
+            for offset in range(1, 15)
+        ],
+    }
+    ctx.responses["workouts"] = {"workouts": [
+        {"start": "2026-03-08T17:00:00-05:00", "end": "2026-03-08T17:20:00-05:00",
+         "duration_min": 20, "avg_heart_rate": 125, "activity": "cycling"},
+        {"start": "2026-02-09T02:00:00-06:00", "duration_min": 20, "avg_heart_rate": 125},
+        {"start": "2026-03-08T16:00:00-05:00", "end": "2026-03-08T16:20:00-05:00",
+         "duration_min": 20, "avg_heart_rate": 125, "activity": "running"},
+    ]}
+    first, second = (datetime(2026, 3, 8, hour, tzinfo=UTC) for hour in (21, 22))
+    elapsed = timedelta(minutes=20)
+    readings = [sample(first + timedelta(seconds=offset), 138) for offset in range(0, 1200, 2)]
+    ctx.responses["samples"] = {
+        (first, first + elapsed, 0): {
+            "metric": "heart_rate", "samples": readings[:500], "truncated": True, "next_sample_offset": 500,
+        },
+        (first, first + elapsed, 500): {"metric": "heart_rate", "samples": readings[500:]},
+        (second, second + elapsed, 0): {"metric": "heart_rate", "samples": [
+            sample(second + timedelta(seconds=offset), 112) for offset in range(0, 1200, 15)
+        ]},
     }
     return ctx
 
@@ -461,7 +508,8 @@ class ConduitTests(unittest.TestCase):
             "start": "2026-03-07T23:59:30-06:00", "end": "2026-03-08T00:00:30-06:00",
             "metric": HRV, "value": 400, "unit": "ms", "source": "other private source",
         })
-        result = self.apply(ctx, "overnight", day=OVERNIGHT_DAY, use_hrv_samples=True)
+        with patch(WINDOW_SUPPORT, return_value=False):
+            result = self.apply(ctx, "overnight", day=OVERNIGHT_DAY, use_hrv_samples=True)
         self.assert_actions(
             ctx, "overview", "sleep", "hourly", "hourly", "hourly", "hourly", "samples", "samples", "overview",
         )
@@ -485,6 +533,39 @@ class ConduitTests(unittest.TestCase):
         self.assertEqual(ctx.calls[-2][2], {
             "action": "samples", "device": DEVICE_ID, "from": "2026-03-05", "to": "2026-03-06", "metrics": [HRV],
         })
+
+    def test_overnight_reads_each_exact_sleep_window_on_capable_connector(self):
+        ctx = overnight_conduit()
+        windows, dates = [], []
+        for night in ctx.responses["sleep"]["nights"]:
+            bedtime = datetime.fromisoformat(night["bedtime"])
+            wake = datetime.fromisoformat(night["wake_time"])
+            start, end = bedtime.astimezone(UTC), wake.astimezone(UTC)
+            windows.append((start, end))
+            dates.append((bedtime.date().isoformat(), wake.date().isoformat()))
+            ctx.responses["samples"][start, end, 0] = {"metric": HRV, "samples": [
+                sample(start + (end - start) * portion, value, HRV, timedelta(minutes=1))
+                for portion, value in ((0.25, 30), (0.5, 40), (0.75, 50))
+            ]}
+        for fail in (False, True):
+            with self.subTest(fail=fail), patch(WINDOW_SUPPORT, return_value=True):
+                ctx.calls.clear()
+                if fail:
+                    start, end = windows[0]
+                    ctx.responses["samples"][start, end, 0]["last_sync"] = "2026-03-09T01:00:01Z"
+                    with self.assertRaisesRegex(AnalyticsError, "request_mismatch"):
+                        self.apply(ctx, "overnight", day=OVERNIGHT_DAY, use_hrv_samples=True)
+                    self.assert_actions(ctx, "overview", "sleep", *("hourly",) * 4, "samples")
+                    continue
+                result = self.apply(ctx, "overnight", day=OVERNIGHT_DAY, use_hrv_samples=True)
+                self.assert_actions(ctx, "overview", "sleep", *("hourly",) * 4, *("samples",) * 3, "overview")
+                queries = [call[2] for call in ctx.calls[6:9]]
+                self.assertEqual([sample_window(query) for query in queries], windows)
+                self.assertEqual([(query["from"], query["to"]) for query in queries], dates)
+                self.assertEqual([query["metrics"] for query in queries], [[HRV]] * 3)
+                hrv = result["data"]["hrv_sdnn"]
+                self.assertEqual((hrv["method"], hrv["value"], hrv["observed_n"], hrv["prior_n"]),
+                                 ("sample_median", 40, 3, 2))
 
     def test_overnight_requires_detailed_heart_scope_before_any_data_read(self):
         for detailed in (["sleep"], "heart", ["heart", None]):
@@ -756,6 +837,220 @@ class ConduitTests(unittest.TestCase):
         self.assertEqual((result["status"], result["code"]), ("unavailable", "profile_peak_unavailable"))
         self.assert_actions(ctx)
 
+    def test_strain_intervals_read_paged_target_workouts_and_preserve_summary(self):
+        from health_analytics.intervals import workout_intervals
+
+        ctx = workout_sample_conduit(resting=60.00004)
+        cycling, _, running = ctx.responses["workouts"]["workouts"]
+        cycling["source"], running["source"] = " \t", "private source"
+        baseline = self.apply(ctx, "strain", max_hr_bpm=190, use_workout_samples=False)
+        self.assert_actions(ctx, "overview", "daily", "workouts", "overview")
+        ctx.calls.clear()
+        with patch(WINDOW_SUPPORT, return_value=True), patch(
+            "health_analytics.intervals.workout_intervals", wraps=workout_intervals,
+        ) as score:
+            result = self.longitudinal(ctx, "strain", day=DAY, max_hr_bpm=190, use_workout_samples=True)
+        self.assertEqual(result["status"], "ok", result)
+        self.assert_actions(ctx, "overview", "daily", "workouts", "samples", "samples", "samples", "overview")
+        queries = [call[2] for call in ctx.calls[3:6]]
+        self.assertEqual([(*sample_window(query), query.get("sample_offset", 0)) for query in queries],
+                         list(ctx.responses["samples"]))
+        self.assertEqual([(query["from"], query["to"], query["metrics"]) for query in queries],
+                         [(DAY.isoformat(), DAY.isoformat(), ["heart_rate"])] * 3)
+        self.assertEqual(result["provenance"]["metrics"], ["resting_heart_rate", "workouts", "heart_rate"])
+        self.assertEqual(score.call_args.args[2], 60.00004)
+        sessions, batches = score.call_args.args[:2]
+        self.assertEqual([item["activity_type"] for item in sessions], ["running", "cycling"])
+        self.assertEqual(sessions[0]["_workout_source"], "private source")
+        self.assertNotIn("_workout_source", sessions[1])
+        self.assertEqual([{source: len(rows) for source, rows in batch.items()} for batch in batches], [
+            {"private source": 600}, {"private source": 80},
+        ])
+        data = deepcopy(result["data"])
+        intervals = data["cardio_load"].pop("intervals")
+        self.assertEqual(data, baseline["data"])
+        self.assertEqual(intervals["unit"], "HRR-min")
+        self.assertIsNone(intervals["reason"])
+        self.assertGreater(intervals["total"], 0)
+        self.assertEqual(len(intervals["items"]), 2)
+        for key in ("start", "end", "_workout_source"):
+            self.assertNotIn(f'"{key}"', json.dumps(result["data"]))
+
+    def test_strain_intervals_matches_an_exact_source_or_reports_ambiguity(self):
+        ctx = workout_sample_conduit()
+        ctx.overview["devices"][0]["categories_shared"].append("activity")
+        daily = ctx.responses["daily"]
+        daily["units"].update(exercise_time="min", active_energy="kcal")
+        for entry in daily["days"]:
+            entry["exercise_time"] = 20
+        daily["days"].append({"date": DAY.isoformat(), "exercise_time": 40})
+        cycling = ctx.responses["workouts"]["workouts"][0]
+        cycling_page = list(ctx.responses["samples"].values())[-1]
+        watch, strap = " Synthetic Watch ", " Synthetic Strap "
+        for reading in cycling_page["samples"]:
+            reading["source"] = watch
+        options = {"max_hr_bpm": 190, "trimp_curve": "banister_female"}
+        summary = self.longitudinal(ctx, "strain", day=DAY, **options)["data"]
+        self.assertEqual(summary["score"], 100)
+        with patch(WINDOW_SUPPORT, return_value=True):
+            single = self.longitudinal(ctx, "strain", day=DAY, use_workout_samples=True, **options)
+            cycling_page["samples"] = [
+                row for reading in cycling_page["samples"] for row in (reading, dict(reading, source=strap, value=138))
+            ]
+            cycling["source"] = watch
+            matched = self.longitudinal(ctx, "strain", day=DAY, use_workout_samples=True, **options)
+            cycling["source"] = watch.lower()
+            ambiguous = self.longitudinal(ctx, "strain", day=DAY, use_workout_samples=True, **options)
+
+        for result in (single, matched, ambiguous):
+            self.assertEqual(result["status"], "ok", result)
+            for private in (watch, strap, watch.lower(), "_workout_source"):
+                self.assertNotIn(private, json.dumps(result))
+        single_intervals, matched_intervals, ambiguous_intervals = [
+            result["data"]["cardio_load"].pop("intervals") for result in (single, matched, ambiguous)
+        ]
+        self.assertEqual(matched["data"], summary)
+        self.assertEqual(ambiguous["data"], summary)
+        running, cycling = single_intervals["items"]
+        self.assertEqual(matched_intervals, dict(single_intervals, items=[running, dict(
+            cycling, selection_method="workout_source_match", source_count=2, excluded_sources=1,
+        )]))
+        self.assertEqual(ambiguous_intervals["items"][0], running)
+        item = ambiguous_intervals["items"][1]
+        self.assertEqual((item["reason"], item["selection_method"], item["source_count"], item["excluded_sources"]),
+                         ("ambiguous_sources", None, 2, 2))
+        self.assertIsNone(ambiguous_intervals["total"])
+        self.assertIn("workout_intervals_unavailable", ambiguous["evidence"]["limitations"])
+
+    def test_strain_intervals_assigns_decimal_resting_median_boundary_to_higher_zone(self):
+        ctx = workout_sample_conduit()
+        for day, resting in zip(ctx.responses["daily"]["days"], [60.1, 60.2] * 7, strict=True):
+            day["resting_heart_rate"]["avg"] = resting
+        for page in ctx.responses["samples"].values():
+            for reading in page["samples"]:
+                reading["value"] = 132.06
+
+        with patch(WINDOW_SUPPORT, return_value=True):
+            result = self.longitudinal(ctx, "strain", day=DAY, max_hr_bpm=180, use_workout_samples=True)
+        self.assertEqual(result["status"], "ok", result)
+        item = result["data"]["cardio_load"]["intervals"]["items"][0]
+        self.assertEqual(item["zone_minutes"], [0, 0, 0, item["covered_minutes"], 0])
+
+    def test_strain_intervals_requires_capability_and_same_device_consent(self):
+        for capability, devices, code in (
+            (False, [device("heart", "workouts", detailed_readings=["heart"])], "sample_windows_unavailable"),
+            (True, [device("heart", detailed_readings=["heart"])], "no_health_access"),
+            (True, [device("workouts")], "no_health_access"),
+            (True, [device("heart", detailed_readings=["heart"]), device("workouts", id="other")], "no_health_access"),
+            (True, [device("heart", "workouts", detailed_readings=["sleep"])], "workout_samples_unavailable"),
+            (True, [device("heart", "workouts", detailed_readings=["heart"], owner="private owner")],
+             "conduit_cross_profile"),
+        ):
+            with self.subTest(code=code), patch(WINDOW_SUPPORT, return_value=capability):
+                ctx = Conduit(*devices)
+                result = self.longitudinal(ctx, "strain", day=DAY, max_hr_bpm=190, use_workout_samples=True)
+                self.assertEqual((result["status"], result["code"], result["data"]), ("unavailable", code, None))
+                self.assert_actions(ctx, *(("overview",) if capability else ()))
+
+    def test_strain_intervals_discards_results_when_access_or_sync_changes(self):
+        for metadata, current, code in (
+            ({"last_sync": "2026-03-09T01:00:01Z"}, None, "request_mismatch"),
+            ({"device_id": "other"}, None, "request_mismatch"),
+            ({"owner": "private owner"}, None, "conduit_cross_profile"),
+            ({"ok": False, "error": "nothing_shared"}, None, "no_health_access"),
+            ({}, device("heart", "workouts", detailed_readings=[]), "access_changed"),
+            ({}, device("heart", detailed_readings=["heart"]), "no_health_access"),
+            ({}, device("heart", "workouts", detailed_readings=["heart"], last_sync="2026-03-09T01:00:01Z"),
+             "access_changed"),
+        ):
+            with self.subTest(code=code, fields=tuple(metadata)), patch(WINDOW_SUPPORT, return_value=True):
+                ctx = workout_sample_conduit()
+                second_page = next(page for key, page in ctx.responses["samples"].items() if key[-1] == 500)
+                second_page.update(metadata)
+                if current is not None:
+                    ctx.after = {"ok": True, "devices": [current]}
+                result = self.longitudinal(ctx, "strain", day=DAY, max_hr_bpm=190, use_workout_samples=True)
+                self.assertEqual((result["status"], result["code"], result["data"]), ("unavailable", code, None))
+                self.assertEqual(result["provenance"]["metrics"], [])
+                tail = ("samples", "overview") if current is not None else ()
+                self.assert_actions(ctx, "overview", "daily", "workouts", "samples", "samples", *tail)
+
+    def test_strain_intervals_skips_reads_without_complete_valid_targets_or_reference(self):
+        for case, reason in (
+            ("short_history", "insufficient_rhr_history"),
+            ("invalid_reference", "invalid_rhr_reference"),
+            ("unknown_list", "workouts_unknown"),
+            ("truncated_list", "workouts_incomplete"),
+            ("no_target_workouts", "no_recorded_workouts"),
+            ("missing_end", "invalid_workout_bounds"),
+            ("excess_duration", "invalid_workout_duration"),
+            ("zero_duration", "invalid_workout_duration"),
+            ("invalid_end", "workouts_incomplete"),
+            ("after_cutoff", "workouts_incomplete"),
+            ("overlap", "workouts_incomplete"),
+        ):
+            with self.subTest(case=case), patch(WINDOW_SUPPORT, return_value=True):
+                ctx = workout_sample_conduit(resting=190 if case == "invalid_reference" else 60)
+                response = ctx.responses["workouts"]
+                target = response["workouts"][0]
+                if case == "short_history":
+                    ctx.responses["daily"]["days"].pop()
+                elif case == "unknown_list":
+                    response["workouts"] = {}
+                elif case == "truncated_list":
+                    response["truncated"] = True
+                elif case == "no_target_workouts":
+                    response["workouts"] = response["workouts"][1:2]
+                elif case == "missing_end":
+                    target.pop("end")
+                elif case == "excess_duration":
+                    target["duration_min"] = 21
+                elif case == "zero_duration":
+                    target["duration_min"] = 0
+                elif case == "invalid_end":
+                    target["end"] = target["start"]
+                elif case == "after_cutoff":
+                    target["end"] = "2026-03-08T21:00:00-05:00"
+                elif case == "overlap":
+                    target["start"] = "2026-03-08T16:10:00-05:00"
+                result = self.apply(ctx, "strain", max_hr_bpm=190, use_workout_samples=True)
+                self.assert_actions(ctx, "overview", "daily", "workouts", "overview")
+                self.assertEqual(result["provenance"]["metrics"], ["resting_heart_rate", "workouts"])
+                intervals = result["data"]["cardio_load"]["intervals"]
+                self.assertEqual((intervals["reason"], intervals["total"], intervals["items"]), (reason, None, []))
+                if case == "missing_end":
+                    self.assertEqual(result["data"]["cardio_load"]["total"], 20)
+
+    def test_strain_intervals_rounds_fractional_sample_end_and_preserves_elapsed_time(self):
+        ctx = workout_sample_conduit()
+        response = ctx.responses["workouts"]
+        response["workouts"] = response["workouts"][:1]
+        response["workouts"][0]["end"] = "2026-03-08T17:20:00.125-05:00"
+        with patch(WINDOW_SUPPORT, return_value=True):
+            result = self.longitudinal(ctx, "strain", day=DAY, max_hr_bpm=190, use_workout_samples=True)
+        self.assertEqual(result["status"], "ok", result)
+        self.assert_actions(ctx, "overview", "daily", "workouts", "samples", "overview")
+        self.assertEqual(ctx.calls[3][2]["sample_end"], "2026-03-08T22:20:00+00:00")
+        intervals = result["data"]["cardio_load"]["intervals"]
+        self.assertIsNone(intervals["reason"])
+        self.assertEqual([item["elapsed_minutes"] for item in intervals["items"]], [20.0021])
+
+    def test_strain_intervals_skips_a_workout_longer_than_24_hours(self):
+        day = date(2026, 11, 1)
+        ctx = workout_sample_conduit(day=day)
+        ctx.overview["devices"][0]["last_sync"] = "2026-11-02T08:00:00Z"
+        ctx.responses["workouts"]["workouts"] = [
+            {"start": "2026-11-01T00:05:00-05:00", "end": "2026-11-01T23:35:00-06:00",
+             "duration_min": 1470, "avg_heart_rate": 125},
+        ]
+        with patch(WINDOW_SUPPORT, return_value=True):
+            result = self.apply(ctx, "strain", day=day, now=datetime(2026, 11, 2, 8, tzinfo=UTC),
+                                max_hr_bpm=190, use_workout_samples=True)
+        self.assert_actions(ctx, "overview", "daily", "workouts", "overview")
+        load = result["data"]["cardio_load"]
+        self.assertEqual(load["total"], 735)
+        self.assertEqual((load["intervals"]["reason"], load["intervals"]["total"]), ("invalid_workout_bounds", None))
+
     def test_strain_cardio_load_flags_incomplete_workout_responses(self):
         for response, reason, flag in (
             ({"workouts": [], "truncated": True}, "workouts_incomplete", "workouts_truncated"),
@@ -999,6 +1294,18 @@ class ConduitTests(unittest.TestCase):
             "items": [{"activity_type": "cycling", "duration_minutes": 20, "mean_heart_rate_bpm": 130,
                        "peak_heart_rate_bpm": 160, "effort_score": None, "effort_source": None, "effort_au": None}],
         })
+
+    def test_strain_intervals_rejects_invalid_workout_heart_rate_before_sampling(self):
+        for mean, peak in ((False, None), (None, "invalid"), (160, 150), (191, None), (None, 191)):
+            with self.subTest(mean=mean, peak=peak), patch(WINDOW_SUPPORT, return_value=True):
+                ctx = workout_sample_conduit()
+                ctx.responses["workouts"]["workouts"][0].update(avg_heart_rate=mean, max_heart_rate=peak)
+                result = self.apply(ctx, "strain", max_hr_bpm=190, use_workout_samples=True)
+                self.assert_actions(ctx, "overview", "daily", "workouts", "overview")
+                intervals = result["data"]["cardio_load"]["intervals"]
+                self.assertEqual(intervals["reason"], "invalid_workout_heart_rate")
+                self.assertIsNone(intervals["total"])
+                self.assertEqual(intervals["items"], [])
 
     def test_conduit_workout_labels_in_workouts_and_cardio_load(self):
         daily = {

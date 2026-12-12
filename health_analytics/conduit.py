@@ -4,9 +4,12 @@ import json
 import re
 from collections import Counter
 from datetime import UTC, date, datetime, time, timedelta
+from fractions import Fraction
 from math import isfinite
+from statistics import median
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from . import samples
 from .history import history
 from .mobile import (
     BALANCE_DAYS, COMPLETE_DAY_KINDS, DAY, HOUR, HISTORY_KINDS, OBSERVATION_CLOCK_SKEW, AnalyticsError,
@@ -16,6 +19,7 @@ from .normalize import (
     _SERIES, _SLEEP_FLOAT_TOLERANCE, _SLEEP_ROUNDING_HOURS, _activity_code, _clock_minutes,
     _normalize_sessions, _normalize_workouts, _number, _sleep_stages, _timestamp,
 )
+from .scores import MIN_PRIOR, PRIOR_DAYS
 
 
 # Analytics metric: (Conduit category, action, field, wire unit)
@@ -398,6 +402,15 @@ def _overnight_sample_dates(windows, zone):
     yield {"from": first.isoformat(), "to": last.isoformat()}
 
 
+def _read_window_samples(ctx, session_id, device, synced, windows, zone, metric, *, group_by_source=False):
+    def read(dates, **options):
+        return _read(ctx, session_id, "samples", device, synced, dates, metrics=[metric], **options)
+
+    if group_by_source:
+        return samples._read_grouped_windows(read, windows, zone, metric)
+    return samples.read_windows(read, windows, zone, metric)
+
+
 def _read_overnight(ctx, session_id, device, synced, response, dates, day, zone, cutoff, flags, use_samples):
     from .overnight import overnight, overnight_windows
 
@@ -414,17 +427,56 @@ def _read_overnight(ctx, session_id, device, synced, response, dates, day, zone,
     hourly = _read_hourly(ctx, session_id, device, synced, days, zone, metrics)
     for metric, values in hourly.items():
         hourly[metric] = {instant: value for instant, value in values.items() if instant in hours and value is not None}
-    if use_samples:
-        samples, sources = [], set()
+    if not use_samples:
+        return overnight(windows, day, zone, hourly["heart_rate"], hrv_hourly=hourly[_HRV])
+    if samples.supports_windows(ctx):
+        batches = _read_window_samples(ctx, session_id, device, synced, sorted(windows.values()), zone, _HRV)
+        readings = [reading for batch in batches for reading in batch]
+    else:
+        readings, sources = [], set()
         for sample_dates in _overnight_sample_dates(windows, zone):
             response = _read(ctx, session_id, "samples", device, synced, sample_dates, metrics=[_HRV])
             batch, batch_sources = _hrv_samples(response, sample_dates, zone, cutoff, windows)
-            samples.extend(batch)
+            readings.extend(batch)
             sources.update(batch_sources)
             if len(sources) > 1:
                 raise AnalyticsError("hrv_samples_unavailable", "unavailable")
-        return overnight(windows, day, zone, hourly["heart_rate"], samples=samples)
-    return overnight(windows, day, zone, hourly["heart_rate"], hrv_hourly=hourly[_HRV])
+    return overnight(windows, day, zone, hourly["heart_rate"], samples=readings)
+
+
+def _workout_sample_inputs(rows, sessions, complete, day, max_hr):
+    if sessions is None:
+        return None, None, "workouts_unknown"
+    if not complete:
+        return None, None, "workouts_incomplete"
+    target = sessions.get(day)
+    if not target:
+        return None, None, "no_recorded_workouts"
+    if any(not item["duration_minutes"] for item in target):
+        return None, None, "invalid_workout_duration"
+    if any("start" not in item or "end" not in item for item in target):
+        return None, None, "invalid_workout_bounds"
+    for item in target:
+        mean, peak = item["mean_heart_rate_bpm"], item["peak_heart_rate_bpm"]
+        if (
+            item.get("_invalid_workout_heart_rate")
+            or (mean is not None and mean > max_hr)
+            or (peak is not None and peak > max_hr)
+        ):
+            return None, None, "invalid_workout_heart_rate"
+
+    # Preserve decimal BPM values in the median for the zone comparison.
+    first = day - timedelta(days=PRIOR_DAYS)
+    prior = [
+        row["resting_heart_rate"] for observed_day, row in rows.items()
+        if first <= observed_day < day and "resting_heart_rate" in row
+    ]
+    if len(prior) < MIN_PRIOR:
+        return None, None, "insufficient_rhr_history"
+    resting = float(median(Fraction(str(value)) for value in prior))
+    if resting >= max_hr:
+        return None, None, "invalid_rhr_reference"
+    return target, resting, None
 
 
 def _workout_summary(entry):
@@ -471,11 +523,16 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     args = _with_sleep_goal(ctx, args)
     kind = args["kind"]
     require_balance = kind == "balance"
-    use_samples = kind == "overnight" and args.get("use_hrv_samples") is True
+    use_hrv_samples = kind == "overnight" and args.get("use_hrv_samples") is True
+    use_workout_samples = kind == "strain" and args.get("use_workout_samples") is True
+    if use_workout_samples and not samples.supports_windows(ctx):
+        raise AnalyticsError("sample_windows_unavailable", "unavailable")
     wanted = _wanted_metrics(args)
     required = ("sleep",) if kind == "patterns" else ()
     if kind in ("heart_rate_dip", "overnight"):
         required = wanted
+    elif use_workout_samples:
+        required = ("resting_heart_rate", "workouts")
     envelope["missing_categories"] = list(wanted)
     overview = _dispatch(ctx, session_id, {"action": "overview"})
     device, metrics = _select(
@@ -524,8 +581,9 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     envelope["missing_categories"] = [metric for metric in wanted if metric not in metrics]
     if kind in COMPLETE_DAY_KINDS and cutoff < next_midnight:
         raise AnalyticsError("incomplete_day", "unavailable")
-    if use_samples and not _has_detailed_heart(device):
-        raise AnalyticsError("hrv_samples_unavailable", "unavailable")
+    if (use_hrv_samples or use_workout_samples) and not _has_detailed_heart(device):
+        code = "hrv_samples_unavailable" if use_hrv_samples else "workout_samples_unavailable"
+        raise AnalyticsError(code, "unavailable")
     if cutoff <= (start if kind in HISTORY_KINDS else day_start):
         raise AnalyticsError("date_not_synced", "unavailable")
 
@@ -556,7 +614,7 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
             data = heart_rate_dip(bounds, hourly["heart_rate"], device_zone)
         elif kind == "overnight":
             data = _read_overnight(
-                ctx, session_id, device, synced, response, dates, day, device_zone, cutoff, flags, use_samples,
+                ctx, session_id, device, synced, response, dates, day, device_zone, cutoff, flags, use_hrv_samples,
             )
         elif action == "sleep":
             _sleep_rows(
@@ -569,8 +627,25 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
             sessions, complete = _normalize_sessions(
                 response.get("workouts"), action_first, action_last, device_zone, cutoff, flags,
                 limit=_WORKOUT_LIMIT, truncated=response.get("truncated", False),
-                maybe_truncated=False, adapt=_workout_summary,
+                maybe_truncated=False, adapt=_workout_summary, preserve_bounds_for=day if use_workout_samples else None,
             )
+
+    intervals, read_heart_rate = None, False
+    if use_workout_samples:
+        from .intervals import workout_intervals
+
+        max_hr, curve = args["max_hr_bpm"], args.get("trimp_curve")
+        target, resting, reason = _workout_sample_inputs(rows, sessions, complete, day, max_hr)
+        if reason is not None:
+            intervals = workout_intervals([], [], None, max_hr, curve)
+            intervals["reason"] = reason
+        else:
+            windows = [(item["start"], item["end"]) for item in target]
+            readings = _read_window_samples(
+                ctx, session_id, device, synced, windows, device_zone, "heart_rate", group_by_source=True,
+            )
+            read_heart_rate = True
+            intervals = workout_intervals(target, readings, resting, max_hr, curve)
 
     # Conduit resolves which profile it reads on every call.
     current, current_metrics = _select(
@@ -580,7 +655,7 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     if (
         any(current.get(key) != device[key] for key in ("id", "name", "time_zone"))
         or current_metrics != metrics or _sync(current.get("last_sync")) != synced
-        or (use_samples and not _has_detailed_heart(current))
+        or ((use_hrv_samples or use_workout_samples) and not _has_detailed_heart(current))
     ):
         raise AnalyticsError("access_changed", "unavailable")
 
@@ -588,5 +663,7 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
         data = history(kind, rows, day, args.get("days", 28), args.get("metric"), args.get("series", False))
     elif kind not in ("workouts", "heart_rate_dip", "overnight"):
         data = _daily_analytics(args, rows, day, sessions=sessions, complete=complete)
-    envelope["provenance"]["metrics"] = metrics
+    if intervals is not None:
+        data["cardio_load"]["intervals"] = intervals
+    envelope["provenance"]["metrics"] = [*metrics, "heart_rate"] if read_heart_rate else metrics
     envelope.update(status="ok", data=data, quality_flags=sorted(flags))
