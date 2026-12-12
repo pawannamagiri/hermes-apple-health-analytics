@@ -40,11 +40,10 @@ from .normalize import (
     _SLEEP_ROUNDING_HOURS,
     _SLEEP_STAGE_TOTAL_TOLERANCE,
 )
+from .quality import MIN_PRIOR, PRIOR_DAYS, RECOVERY_SIGNALS, baseline_evidence, recovery_limitations
 
 
 Rows = dict[date, dict[str, float]]
-PRIOR_DAYS = 28
-MIN_PRIOR = 14
 DEBT_NIGHTS = 7
 SLEEP_TARGET_LIMIT_TOLERANCE = 1e-12
 SLEEP_STAGES = ("deep", "rem", "core")
@@ -68,6 +67,7 @@ def daily(kind: str, rows: Rows, day: date, target_hours: float | None = None) -
     Missing or invalid observations are omitted from reference statistics.
     Scores range from 0 to 100. Components report their scoring weights, and
     other floats are rounded to four decimal places when returned.
+    Recovery leave-one-out changes are calculated before rounding.
     """
     if not isinstance(kind, str) or kind not in HIGHER_MEANS:
         raise ValueError(f"Unknown daily analytics kind: {kind!r}")
@@ -76,10 +76,26 @@ def daily(kind: str, rows: Rows, day: date, target_hours: float | None = None) -
 
     if kind == "sleep":
         result = _sleep(rows, day, target_hours)
+        metrics = ("sleep",)
     elif kind == "recovery":
         result = _recovery(rows, day, target_hours)
+        metrics = RECOVERY_SIGNALS
     else:
         result = _strain(rows, day)
+        metrics = (result["metric"],)
+
+    result["quality"]["baseline_evidence"] = {
+        metric: _prior_baseline(rows, day, metric, result["components"][metric]["unit"])
+        for metric in metrics
+    }
+    if kind == "recovery":
+        hrv, rhr = RECOVERY_SIGNALS
+        changes = dict.fromkeys(RECOVERY_SIGNALS)
+        if result["quality"]["eligible_signals"] == 2:
+            changes[hrv] = result["components"][rhr]["score"] - result["score"]
+            changes[rhr] = result["components"][hrv]["score"] - result["score"]
+        result["quality"]["leave_one_out_points"] = changes
+        result["quality"]["limitations"] = recovery_limitations(result["components"])
 
     available = result["score"] is not None
     rounded = _round_output({
@@ -185,6 +201,15 @@ def _history(rows, day, key, start=1, stop=PRIOR_DAYS + 1):
     ]
 
 
+def _prior_baseline(rows, day, metric, unit):
+    prior = [
+        _value(rows.get(day - timedelta(days=offset), {}), metric)
+        if offset < day.toordinal() else None
+        for offset in range(PRIOR_DAYS, 0, -1)
+    ]
+    return baseline_evidence(prior, unit)
+
+
 def _difference(value, baseline):
     if value is None or baseline is None:
         return {"delta": None, "direction": None}
@@ -218,23 +243,24 @@ def _sleep_target(prior, explicit):
 
 def _sleep_gaps(rows, day, explicit, start):
     gaps = []
+    fallback_n = 0
     for offset in range(start, min(start + DEBT_NIGHTS, day.toordinal())):
         night = day - timedelta(days=offset)
         hours = _value(rows.get(night, {}), "sleep")
         if hours is None:
             continue
         prior = _history(rows, night, "sleep")
-        target = _sleep_target(prior, explicit)["value"]
-        gaps.append(target - hours)
-    return gaps
+        target = _sleep_target(prior, explicit)
+        gaps.append(target["value"] - hours)
+        fallback_n += target["source"] == "adult_default"
+    return gaps, fallback_n
 
 
 def _net_sleep_debt(gaps):
     return max(0.0, fsum(gaps)) if len(gaps) == DEBT_NIGHTS else None
 
 
-def _sleep_scoring_target(rows, day, explicit, base):
-    gaps = _sleep_gaps(rows, day, explicit, start=1)
+def _sleep_scoring_target(gaps, base):
     debt = _net_sleep_debt(gaps)
     extra = 0.0 if debt is None else debt / DEBT_NIGHTS
     value = base + extra
@@ -265,12 +291,15 @@ def _sleep_efficiency(row, hours):
 
 
 def _sleep_snapshot(rows, day, explicit):
+    """Return the sleep score data and fallback count for a complete debt window."""
     row = rows.get(day, {})
     hours = _value(row, "sleep")
     efficiency = _sleep_efficiency(row, hours)
     prior = _history(rows, day, "sleep")
     target = _sleep_target(prior, explicit)
-    scoring_target = _sleep_scoring_target(rows, day, explicit, target["value"])
+    gaps, fallback_n = _sleep_gaps(rows, day, explicit, start=1)
+    scoring_target = _sleep_scoring_target(gaps, target["value"])
+    debt_fallback_n = fallback_n if scoring_target["prior_debt"] is not None else None
     duration = score = None
     duration_weight = efficiency_weight = 0
     if hours is not None:
@@ -298,7 +327,7 @@ def _sleep_snapshot(rows, day, explicit):
                 "weight": efficiency_weight,
             },
         },
-    }
+    }, debt_fallback_n
 
 
 def _nightly_continuity(row, hours):
@@ -518,8 +547,8 @@ def _stage_comparison(rows, day, row, hours):
 
 
 def _sleep(rows, day, explicit):
-    result = _sleep_snapshot(rows, day, explicit)
-    gaps = _sleep_gaps(rows, day, explicit, start=0)
+    result, _ = _sleep_snapshot(rows, day, explicit)
+    gaps, _ = _sleep_gaps(rows, day, explicit, start=0)
     debt = _net_sleep_debt(gaps)
     complete = debt is not None
 
@@ -621,7 +650,7 @@ def _recovery(rows, day, explicit):
     for component in components.values():
         component["weight"] = weight if component["score"] is not None else 0
 
-    sleep = _sleep_snapshot(rows, day, explicit)
+    sleep, _ = _sleep_snapshot(rows, day, explicit)
     components["sleep"] = {
         **sleep["components"]["sleep"],
         "score": sleep["score"],

@@ -406,9 +406,9 @@ def _cardio_workout_item(workout: dict, elapsed: timedelta, flags: set[str]) -> 
 
 def _normalize_sessions(
     raw, first, day, zone, cutoff, flags, *, total=None, limit=_WORKOUT_LIMIT,
-    truncated=False, maybe_truncated=True, adapt=None,
+    truncated=False, maybe_truncated=True, adapt=None, session_window=None,
 ):
-    """Return validated workouts by local start date and whether the range list is complete."""
+    """Validate list completeness and collect starts within the optional scoring window."""
     complete = truncated is False
     if truncated is True:
         flags.add("workouts_truncated")
@@ -429,6 +429,7 @@ def _normalize_sessions(
         flags.add("workouts_maybe_truncated")
         complete = False
 
+    session_first, session_last = session_window or (first, day)
     intervals = []
     for entry in raw[:limit]:
         start = _timestamp(entry.get("start")) if isinstance(entry, dict) else None
@@ -442,6 +443,9 @@ def _normalize_sessions(
             continue
         if not first <= local_day <= day:
             flags.add("invalid_workout_bounds")
+            complete = False
+            continue
+        if not session_first <= local_day <= session_last:
             continue
         workout = adapt(entry) if adapt is not None else entry
         end = _workout_end(entry, workout, start, flags)

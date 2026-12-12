@@ -1,6 +1,6 @@
 manifest_version: 2
 name: hermes-health-analytics
-version: "0.12.0"
+version: "1.0.0"
 kind: standalone
 description: On-demand analytics for Apple Health data shared with Hermes through Mobile or Conduit.
 requires_hermes: ">=0.23.6"
@@ -19,11 +19,11 @@ config_schema:
     type: float
     description: >-
       Optional base sleep goal for this profile, from 4 to 12 hours.
-      Used for sleep and recovery unless the request supplies a base goal override.
+      Used for sleep, recovery and sleep score history unless the request supplies a base goal override.
   observed_peak_hr_bpm:
     type: int
     description: >-
       Observed peak heart rate in bpm for this profile, from 60 to 250.
-      Used as a provisional maximum only when strain opts in with use_profile_peak.
+      Used as a provisional maximum only when strain or balance opts in with use_profile_peak.
 provides_tools:
   - health_analytics

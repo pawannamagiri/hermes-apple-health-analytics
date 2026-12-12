@@ -833,6 +833,13 @@ class MobileTests(unittest.TestCase):
         cardio = ["resting_heart_rate", "workouts"]
         ctx = Connector(device([*volume, *cardio, "steps"]))
         starts = [NOW.replace(hour=0) - timedelta(days=offset) for offset in range(14, -1, -1)]
+        workout = {
+            "start": "2026-03-09T15:30:00Z", "end": "2026-03-09T16:00:00Z",
+            "activity_type": "running", "duration_minutes": 30,
+            "statistics": {"heart_rate_bpm": {"average": 125}}, "source": "private-sample",
+        }
+        warmup = {**workout, "start": "2026-02-09T15:30:00Z", "end": "2026-02-09T16:00:00Z"}
+        prior = {**workout, "start": "2026-02-10T15:30:00Z", "end": "2026-02-10T16:00:00Z"}
         payload = {
             "buckets": [
                 {"start": start.isoformat(), "end": end.isoformat()}
@@ -843,11 +850,8 @@ class MobileTests(unittest.TestCase):
                 "resting_heart_rate": {"unit": "bpm", "series": [60] * 14 + [90]},
                 "steps": "private-sample",
             },
-            "workouts": [{
-                "start": "2026-03-09T15:30:00Z", "end": "2026-03-09T16:00:00Z",
-                "activity_type": "running", "duration_minutes": 30,
-                "statistics": {"heart_rate_bpm": {"average": 125}}, "source": "private-sample",
-            }],
+            "workouts": [workout, prior, warmup, warmup],
+            "workouts_count": 4,
         }
         ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
         ctx.settings["observed_peak_hr_bpm"] = 180
@@ -869,13 +873,14 @@ class MobileTests(unittest.TestCase):
             "start": "2026-02-09T00:00:00+00:00", "end": "2026-03-09T16:00:00+00:00",
         })
         self.assertEqual(opted_in["status"], "ok", opted_in)
-        self.assertEqual(opted_in["algorithm_version"], "0.12.0")
+        self.assertEqual(opted_in["algorithm_version"], "1.0.0")
         self.assertEqual(opted_in["provenance"]["metrics"], [*volume, *cardio])
         self.assertEqual(opted_in["missing_categories"], [])
-        self.assertNotIn("invalid_metric_unit", opted_in["quality_flags"])
+        self.assertEqual(opted_in["quality_flags"], ["partial_day_bucket"])
         load = opted_in["data"].pop("cardio_load")
         self.assertEqual(opted_in["data"], default["data"])
         self.assertEqual((load["method"], load["total"]), ("hrr_minutes", 15))
+        self.assertEqual(load["comparison_7d_vs_prior_21d"]["prior_21d"]["total"], 15)
         self.assertEqual(load["reference"]["resting_heart_rate_bpm"], 60)
         self.assertEqual(load["reference"]["max_hr_bpm"], 190)
         self.assertEqual(load["reference"]["max_hr_source"], "explicit_max_hr")
@@ -944,6 +949,240 @@ class MobileTests(unittest.TestCase):
         self.assertEqual(load["reason"], "workouts_incomplete")
         self.assertEqual([item["duration_minutes"] for item in load["items"]], [15])
 
+    def test_sleep_score_history_uses_minimum_scope_at_the_day_limit(self):
+        ctx = Connector(device(["sleep", "resting_heart_rate", "workouts"]))
+        day = NOW.date() - timedelta(days=1)
+        nights = [
+            {
+                "start": f"{day - timedelta(days=offset + 1)}T23:00:00Z",
+                "end": f"{day - timedelta(days=offset)}T07:00:00Z",
+                "asleep_hours": 7,
+            }
+            for offset in range(89)
+        ]
+
+        for settings, options, warmup, source, median in (
+            ({}, {}, 35, "automatic", 100),
+            ({"sleep_goal_hours": 8}, {}, 7, "profile", 77.7778),
+            ({"sleep_goal_hours": 8}, {"target_hours": 7.5}, 7, "explicit", 87.5),
+        ):
+            with self.subTest(source=source):
+                ctx.settings = settings
+                ctx.change_receipt = lambda receipt: receipt["result"]["data"].update(
+                    sleep={"nights": nights[:54 + warmup]},
+                )
+                result = self.run_tool(
+                    ctx, kind="score_history", metric="sleep", days=54, series=True, timezone="UTC", **options,
+                )
+                self.assertEqual(result["status"], "ok", result)
+                start = NOW.replace(hour=0) - timedelta(days=54 + warmup + 1)
+                self.assertEqual(ctx.saved_query, {
+                    "metrics": ["sleep"], "interval": "day", "start": start.isoformat(),
+                    "end": NOW.replace(hour=0).isoformat(),
+                })
+                self.assertEqual(result["date"], day.isoformat())
+                self.assertEqual(result["range"]["start_date"], (start.date() + timedelta(days=1)).isoformat())
+                data = result["data"]
+                self.assertEqual((data["target_source"], data["median"]), (source, median))
+                self.assertEqual(data["incomplete_debt_n"], 0)
+                self.assertEqual(data["series"], [
+                    {"date": (day - timedelta(days=offset)).isoformat(), "value": median, "basis": "duration_only"}
+                    for offset in reversed(range(54))
+                ])
+
+    def test_longitudinal_daily_reads_use_only_score_or_measurement_inputs(self):
+        hrv, rhr = "heart_rate_variability", "resting_heart_rate"
+        ctx = Connector(device(["sleep", hrv, rhr, "exercise_minutes", "active_energy", "steps"]))
+        ctx.settings["sleep_goal_hours"] = "invalid-unused-goal"
+        end = NOW.replace(hour=0)
+        for kind, metric, inputs, days in (
+            ("score_history", "recovery", [hrv, rhr], 56),
+            ("score_history", "strain", ["exercise_minutes", "active_energy"], 56),
+            ("changes", "steps", ["steps"], 42),
+        ):
+            with self.subTest(kind=kind, metric=metric):
+                result = self.run_tool(ctx, kind=kind, metric=metric, timezone="UTC")
+                self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(ctx.saved_query, {
+                    "metrics": inputs, "interval": "day", "start": (end - timedelta(days=days)).isoformat(),
+                    "end": end.isoformat(),
+                })
+                self.assertEqual(result["data"]["metric"], metric)
+                self.assertNotIn("series", result["data"])
+
+    def test_balance_limits_reads_and_requires_same_device_consent(self):
+        hrv, rhr = "heart_rate_variability", "resting_heart_rate"
+        ctx = Connector(device([hrv, rhr, "exercise_minutes", "workouts", "sleep", "active_energy"]))
+        ctx.settings["observed_peak_hr_bpm"] = 180
+        end = NOW.replace(hour=0)
+        for options, activity, days, max_source in (
+            ({}, "exercise_minutes", 56, None),
+            ({"use_profile_peak": False}, "exercise_minutes", 56, None),
+            ({"max_hr_bpm": 190}, "workouts", 57, "explicit_max_hr"),
+            ({"use_profile_peak": True, "trimp_curve": "banister_male"}, "workouts", 57, "profile_observed_peak"),
+        ):
+            with self.subTest(options=options):
+                result = self.run_tool(ctx, kind="balance", timezone="UTC", **options)
+                self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(ctx.saved_query, {
+                    "metrics": [hrv, rhr, activity], "interval": "day",
+                    "start": (end - timedelta(days=days)).isoformat(), "end": end.isoformat(),
+                })
+                exposure = result["data"]["exposure"]
+                if max_source is None:
+                    self.assertEqual(exposure["metric"], "exercise_minutes")
+                else:
+                    self.assertEqual(exposure["reference"]["max_hr_source"], max_source)
+                    self.assertEqual(exposure["method"], options.get("trimp_curve", "hrr_minutes"))
+                self.assertEqual(exposure["coverage"]["expected"], 28)
+
+                # Sharing HRV with workouts does not remove the resting HR requirement.
+                activity_grants = [activity] if max_source is None else [activity, hrv]
+                split = Connector(device(activity_grants), device([rhr], device_id="other-device"))
+                split.settings = ctx.settings
+                denied = self.run_tool(split, kind="balance", timezone="UTC", **options)
+                self.assertEqual((denied["status"], denied["code"]), ("unavailable", "no_health_access"))
+                self.assertEqual(split.calls, [("mobile_devices", {})])
+
+        single = Connector(device([hrv, "exercise_minutes"]))
+        result = self.run_tool(single, kind="balance", timezone="UTC")
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(single.saved_query["metrics"], [hrv, "exercise_minutes"])
+        self.assertEqual(result["missing_categories"], [rhr])
+
+    def test_balance_cardio_uses_validated_workouts_only_in_paired_dates(self):
+        ctx = Connector(device(["resting_heart_rate", "workouts"]))
+        end = NOW.replace(hour=0)
+        starts = [end - timedelta(days=offset) for offset in range(57, 0, -1)]
+        day = starts[-1]
+        workouts = [
+            {
+                "start": (day + timedelta(days=-offset, hours=9)).isoformat(), "duration_minutes": 30,
+                "statistics": {"heart_rate_bpm": {"average": 125}}, "source": "private-sample",
+            }
+            for offset in (1, 28, 45, 45, 0, 0)
+        ]
+        payload = {
+            "buckets": [
+                {"start": start.isoformat(), "end": stop.isoformat()}
+                for start, stop in zip(starts, [*starts[1:], end])
+            ],
+            "metrics": {"resting_heart_rate": {"unit": "bpm", "series": [60] * len(starts)}},
+            "workouts": workouts,
+            "workouts_count": len(workouts),
+        }
+        ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
+
+        result = self.run_tool(ctx, kind="balance", timezone="UTC", max_hr_bpm=190)
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(result["quality_flags"], [])
+        self.assertEqual(result["data"]["coverage"]["basis_counts"], {"rhr_only": 28})
+        comparison = result["data"]["comparison_7d_vs_prior_21d"]
+        for name, value in (("recent_7d", 15), ("prior_21d", 5)):
+            load = comparison[name]["load"]
+            self.assertEqual(load["value"], value)
+            self.assertEqual(load["coverage"]["n"], 1)
+
+        invalid_interval = {**workouts[0], "end": workouts[0]["start"]}
+        capped = workouts + [workouts[-1]] * (60 - len(workouts))
+        for entries, total, flag in (
+            ([invalid_interval, *workouts[1:]], len(workouts), "invalid_workout_bounds"),
+            ([*workouts, {"start": "malformed"}], len(workouts) + 1, "invalid_workout_date"),
+            (workouts, len(workouts) + 1, "workouts_truncated"),
+            (capped, len(capped), "workouts_maybe_truncated"),
+        ):
+            with self.subTest(flag=flag):
+                payload.update(workouts=entries, workouts_count=total)
+                result = self.run_tool(ctx, kind="balance", timezone="UTC", max_hr_bpm=190)
+                self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(result["quality_flags"], [flag])
+                load = result["data"]["comparison_7d_vs_prior_21d"]["recent_7d"]["load"]
+                self.assertIsNone(load["value"])
+                self.assertEqual(load["reason"], "workouts_incomplete")
+
+    def test_complete_day_kinds_reject_today_and_pending_partial_cutoffs(self):
+        ctx = Connector(device(["steps", "resting_heart_rate", "exercise_minutes"]))
+        today = NOW.date().isoformat()
+        for options in (
+            {"kind": "score_history", "metric": "recovery"}, {"kind": "changes", "metric": "steps"},
+            {"kind": "balance"},
+        ):
+            with self.subTest(options=options):
+                result = self.run_tool(ctx, date=today, timezone="UTC", **options)
+                self.assertEqual((result["status"], result["code"]), ("unavailable", "incomplete_day"))
+                self.assertTrue(result["range"]["partial"])
+        self.assertEqual(ctx.calls, [])
+
+        # A previously submitted summary can have today's partial cutoff in its receipt.
+        ctx.status = "running"
+        pending = self.run_tool(ctx, kind="trend", metric="steps", days=42, date=today, timezone="UTC")
+        self.assertEqual(pending["status"], "pending")
+        tomorrow = NOW.replace(hour=1) + timedelta(days=1)
+        result = self.run_tool(
+            ctx, tomorrow, kind="changes", metric="steps", date=today, timezone="UTC", request_id=pending["request_id"],
+        )
+        self.assertEqual((result["status"], result["code"]), ("unavailable", "incomplete_day"))
+        self.assertTrue(result["range"]["partial"])
+        self.assertIsNone(result["data"])
+        self.assertNotIn("request_id", result)
+
+        ctx.status = "succeeded"
+        almost_midnight = NOW.replace(hour=0) - timedelta(milliseconds=500)
+        ctx.change_receipt = lambda receipt: receipt["result"]["data"].update(end=almost_midnight.isoformat())
+        result = self.run_tool(ctx, kind="changes", metric="steps", timezone="UTC")
+        self.assertEqual((result["status"], result["code"]), ("unavailable", "incomplete_day"))
+        self.assertEqual(result["range"]["as_of"], almost_midnight.isoformat())
+
+    def test_complete_day_kinds_reject_a_partial_bucket_within_payload_time_tolerance(self):
+        ctx = Connector(device(["steps", "resting_heart_rate", "exercise_minutes"]))
+        midnight = NOW.replace(hour=0)
+        start = midnight - timedelta(days=1)
+        end = midnight - timedelta(seconds=1)
+        payload = {
+            "end": end.isoformat(),
+            "buckets": [{"start": start.isoformat(), "end": end.isoformat()}],
+            "metrics": {
+                "steps": {"unit": "steps", "series": [100]},
+                "resting_heart_rate": {"unit": "bpm", "series": [60]},
+                "exercise_minutes": {"unit": "min", "series": [20]},
+            },
+        }
+        ctx.change_receipt = lambda receipt: receipt["result"].update(data=payload)
+        for options in (
+            {"kind": "score_history", "metric": "recovery"}, {"kind": "changes", "metric": "steps"},
+            {"kind": "balance"},
+        ):
+            with self.subTest(options=options):
+                result = self.run_tool(ctx, timezone="UTC", **options)
+                self.assertEqual((result["status"], result.get("code"), result["data"]),
+                                 ("unavailable", "incomplete_day", None))
+                self.assertEqual(result["range"]["as_of"], end.isoformat())
+                self.assertTrue(result["range"]["partial"])
+                self.assertIn("incomplete_day", result["quality_flags"])
+
+        trend = self.run_tool(ctx, kind="trend", metric="steps", series=True, timezone="UTC")
+        self.assertEqual(trend["status"], "ok", trend)
+        self.assertIn("partial_day_bucket", trend["quality_flags"])
+        self.assertEqual(trend["data"]["series"], [{"date": start.date().isoformat(), "value": 100}])
+
+    def test_patterns_requires_sleep_access_on_the_selected_device(self):
+        activity = device(["exercise_minutes"])
+        ctx = Connector(activity)
+        result = self.run_tool(ctx, kind="patterns", timezone="UTC")
+        self.assertEqual((result["status"], result["code"]), ("unavailable", "no_health_access"))
+        self.assertEqual(result["missing_categories"], ["sleep"])
+        self.assertEqual(ctx.calls, [("mobile_devices", {})])
+
+        ctx = Connector(activity, device(["sleep"], device_id="sleep-device"))
+        result = self.run_tool(ctx, kind="patterns", timezone="UTC", device_id=DEVICE)
+        self.assertEqual((result["status"], result["code"]), ("unavailable", "no_health_access"))
+        self.assertEqual(ctx.calls, [("mobile_devices", {})])
+
+        result = self.run_tool(ctx, kind="patterns", timezone="UTC")
+        self.assertEqual(result["status"], "ok", result)
+        self.assertEqual(ctx.saved_query["metrics"], ["sleep"])
+        self.assertEqual(result["missing_categories"], ["exercise_minutes"])
+
     def test_rejects_invalid_arguments_before_dispatch(self):
         invalid = (
             {"kind": []}, {"kind": "trend"}, {"kind": "trend", "metric": "workouts"},
@@ -964,6 +1203,18 @@ class MobileTests(unittest.TestCase):
             {"kind": "strain", "use_profile_peak": True, "trimp_curve": "automatic"},
             {"kind": "strain", "use_profile_peak": False, "trimp_curve": "banister_male"},
             *({"kind": "strain", "use_profile_peak": opt_in} for opt_in in (1, "true", None)),
+            {"kind": "score_history"}, {"kind": "score_history", "metric": "steps"},
+            *({"kind": "score_history", "metric": "sleep", "days": days} for days in (True, 6, 55)),
+            {"kind": "score_history", "metric": "sleep", "series": 1},
+            {"kind": "score_history", "metric": "recovery", "target_hours": 8},
+            {"kind": "score_history", "metric": "strain", "max_hr_bpm": 190},
+            {"kind": "changes"}, {"kind": "changes", "metric": "recovery"},
+            {"kind": "changes", "metric": "steps", "series": False}, {"kind": "changes", "metric": "steps", "days": 42},
+            {"kind": "changes", "metric": "sleep", "target_hours": 8},
+            {"kind": "balance", "days": 28}, {"kind": "balance", "metric": "exercise_minutes"},
+            {"kind": "balance", "max_hr_bpm": 190, "use_profile_peak": True},
+            {"kind": "balance", "use_profile_peak": 1}, {"kind": "balance", "max_hr_bpm": 59},
+            {"kind": "balance", "trimp_curve": "banister_female"},
             {"kind": "workouts", "date": "20260309"}, {"kind": "workouts", "timezone": "Unknown/Zone"},
             {"kind": "workouts", "request_id": "private-error"}, {"kind": "workouts", "unknown": "private-error"},
         )

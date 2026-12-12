@@ -173,6 +173,35 @@ class OvernightTests(unittest.TestCase):
         self.assertEqual((hrv["method"], hrv["value"]), ("sample_median", None))
         self.assertEqual(overnight(windows, DAY, UTC, {})["hrv_sdnn"]["method"], "unavailable")
 
+    def test_hrv_requires_at_least_a_quarter_window_between_midpoints(self):
+        start, end = _bounds()
+        prior_start, prior_end = _bounds(1)
+        extra = timedelta(microseconds=1)
+        hourly = {
+            night_start + hour * HOUR: 40
+            for night_start in (start, prior_start) for hour in (2, 3, 4)
+        }
+        samples = [
+            _sample(hour + timedelta(minutes=29, seconds=30), 60, value)
+            for hour, value in hourly.items()
+        ]
+
+        for inputs in ({"hrv_hourly": hourly}, {"samples": samples}):
+            for clustered in (False, True):
+                with self.subTest(mode=next(iter(inputs)), clustered=clustered):
+                    windows = {DAY: (start, end), prior_end.date(): (prior_start, prior_end)}
+                    extended_day = DAY if clustered else prior_end.date()
+                    lower, upper = windows[extended_day]
+                    windows[extended_day] = (lower, upper + extra)
+                    hrv = overnight(windows, DAY, UTC, {}, **inputs)["hrv_sdnn"]
+                    self.assertEqual((hrv["observed_n"], hrv["both_halves"]), (3, True))
+                    if clustered:
+                        self.assertEqual((hrv["value"], hrv["prior_n"], hrv.get("reason")),
+                                         (None, 1, "clustered_readings"))
+                    else:
+                        self.assertEqual((hrv["value"], hrv["prior_n"]), (40, 0))
+                        self.assertNotIn("reason", hrv)
+
 
 if __name__ == "__main__":
     unittest.main()

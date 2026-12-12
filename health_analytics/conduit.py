@@ -9,8 +9,8 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .history import history
 from .mobile import (
-    DAY, HOUR, HISTORY_KINDS, OBSERVATION_CLOCK_SKEW, AnalyticsError,
-    _daily_analytics, _lookback, _midnight, _wanted_metrics, _with_sleep_goal,
+    BALANCE_DAYS, COMPLETE_DAY_KINDS, DAY, HOUR, HISTORY_KINDS, OBSERVATION_CLOCK_SKEW, AnalyticsError,
+    _daily_analytics, _has_balance_access, _lookback, _midnight, _wanted_metrics, _with_sleep_goal,
 )
 from .normalize import (
     _SERIES, _SLEEP_FLOAT_TOLERANCE, _SLEEP_ROUNDING_HOURS, _activity_code, _clock_minutes,
@@ -86,7 +86,7 @@ def _sync(value):
     return _timestamp(value.partition(" ")[0]) if isinstance(value, str) else None
 
 
-def _select(overview, selected, wanted, *, require_all=False, missing_categories=None):
+def _select(overview, selected, wanted, *, required=(), require_balance=False, missing_categories=None):
     devices = overview.get("devices")
     if not isinstance(devices, list):
         raise AnalyticsError("invalid_response")
@@ -105,7 +105,8 @@ def _select(overview, selected, wanted, *, require_all=False, missing_categories
         candidates.append((device, metrics))
     choices = [
         (device, metrics) for device, metrics in candidates
-        if metrics and (not require_all or len(metrics) == len(wanted))
+        if metrics and all(metric in metrics for metric in required)
+        and (not require_balance or _has_balance_access(metrics, wanted))
     ]
     if not choices:
         if missing_categories is not None and len(candidates) == 1:
@@ -469,14 +470,17 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     _authorize(ctx, session_id)
     args = _with_sleep_goal(ctx, args)
     kind = args["kind"]
-    require_all = kind in ("heart_rate_dip", "overnight")
+    require_balance = kind == "balance"
     use_samples = kind == "overnight" and args.get("use_hrv_samples") is True
     wanted = _wanted_metrics(args)
+    required = ("sleep",) if kind == "patterns" else ()
+    if kind in ("heart_rate_dip", "overnight"):
+        required = wanted
     envelope["missing_categories"] = list(wanted)
     overview = _dispatch(ctx, session_id, {"action": "overview"})
     device, metrics = _select(
-        overview, args.get("device_id"), wanted, require_all=require_all,
-        missing_categories=envelope["missing_categories"] if require_all else None,
+        overview, args.get("device_id"), wanted, required=required, require_balance=require_balance,
+        missing_categories=envelope["missing_categories"] if required or require_balance else None,
     )
     name, synced = device.get("name"), _sync(device.get("last_sync"))
     if not isinstance(name, str) or not name.strip() or synced is None:
@@ -491,7 +495,7 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
         raise AnalyticsError("time_zone_mismatch", "unavailable")
 
     today = now.astimezone(device_zone).date()
-    day = requested_day or (today - DAY if kind in HISTORY_KINDS else today)
+    day = requested_day or (today - DAY if kind in HISTORY_KINDS or kind in COMPLETE_DAY_KINDS else today)
     if day > today:
         raise AnalyticsError("future_date")
     try:
@@ -518,6 +522,8 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
     })
     envelope["provenance"]["observed_at"] = synced.isoformat()
     envelope["missing_categories"] = [metric for metric in wanted if metric not in metrics]
+    if kind in COMPLETE_DAY_KINDS and cutoff < next_midnight:
+        raise AnalyticsError("incomplete_day", "unavailable")
     if use_samples and not _has_detailed_heart(device):
         raise AnalyticsError("hrv_samples_unavailable", "unavailable")
     if cutoff <= (start if kind in HISTORY_KINDS else day_start):
@@ -525,14 +531,19 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
 
     rows, data = {}, None
     sessions, complete = None, False
-    last = day.isoformat() if kind == "overnight" else min(day, sync_day).isoformat()
+    last = day if kind == "overnight" else min(day, sync_day)
     actions = ("sleep",) if kind == "overnight" else ("daily", "sleep", "workouts")
     for action in actions:
         requested = [metric for metric in metrics if _METRICS[metric][1] == action]
         if not requested:
             continue
-        action_first = day - timedelta(days=_lookback(args, requested))
-        dates = {"from": action_first.isoformat(), "to": last}
+        if require_balance and action == "workouts":
+            action_first, action_last = day - timedelta(days=BALANCE_DAYS), day - DAY
+        elif kind == "strain" and action == "workouts":
+            action_first, action_last = day - timedelta(days=27), last
+        else:
+            action_first, action_last = day - timedelta(days=_lookback(args, requested)), last
+        dates = {"from": action_first.isoformat(), "to": action_last.isoformat()}
         options = {"metrics": [_METRICS[metric][2] for metric in requested]} if action == "daily" else {}
         response = _read(ctx, session_id, action, device, synced, dates, **options)
         if action == "daily":
@@ -556,14 +567,15 @@ def apply_conduit(ctx, args, envelope, zone, requested_day, now, session_id):
             flags.update(data["flags"])
         else:
             sessions, complete = _normalize_sessions(
-                response.get("workouts"), action_first, day, device_zone, cutoff, flags,
+                response.get("workouts"), action_first, action_last, device_zone, cutoff, flags,
                 limit=_WORKOUT_LIMIT, truncated=response.get("truncated", False),
                 maybe_truncated=False, adapt=_workout_summary,
             )
 
     # Conduit resolves which profile it reads on every call.
     current, current_metrics = _select(
-        _dispatch(ctx, session_id, {"action": "overview"}), args.get("device_id"), wanted, require_all=require_all,
+        _dispatch(ctx, session_id, {"action": "overview"}), args.get("device_id"), wanted,
+        required=required, require_balance=require_balance,
     )
     if (
         any(current.get(key) != device[key] for key in ("id", "name", "time_zone"))

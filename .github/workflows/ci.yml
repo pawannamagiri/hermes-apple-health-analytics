@@ -21,8 +21,17 @@ jobs:
       - run: python -m unittest discover -s tests -v
 
   hermes:
+    name: Hermes ${{ matrix.version }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: v0.23.6
+            sha: a6d60eda2aa6d0bf59189a79647ca8e35600a141
+          - version: v1.0.1
+            sha: 1432f26bd6df5474ce36fb3c77acf4555de283c7
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,7 +40,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: NousResearch/hermes-agent
-          ref: refs/tags/v1.0.1
+          ref: ${{ matrix.sha }}
           path: hermes-source
           persist-credentials: false
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
@@ -39,15 +48,16 @@ jobs:
           python-version: '3.14'
       - name: Install the pinned Hermes revision
         run: |
-          test "$(git -C hermes-source rev-parse HEAD)" = 1432f26bd6df5474ce36fb3c77acf4555de283c7
+          test "$(git -C hermes-source rev-parse HEAD)" = '${{ matrix.sha }}'
           export UV_PROJECT_ENVIRONMENT="$RUNNER_TEMP/hermes-venv"
+          hermes_home="$(mktemp -d "$RUNNER_TEMP/hermes-home.XXXXXX")"
           printf 'UV_PROJECT_ENVIRONMENT=%s\nHERMES_HOME=%s\n' \
-            "$UV_PROJECT_ENVIRONMENT" "$RUNNER_TEMP/hermes-home" >> "$GITHUB_ENV"
+            "$UV_PROJECT_ENVIRONMENT" "$hermes_home" >> "$GITHUB_ENV"
           python -m pip install uv==0.13.5
           uv sync --project hermes-source --frozen --no-dev --python "$(command -v python)"
       - name: Validate the plugin
         working-directory: plugin
-        run: '"$UV_PROJECT_ENVIRONMENT/bin/hermes" plugins validate .'
-      - name: Discover the plugin and dispatch a synthetic trend
+        run: 'HOME="$HERMES_HOME" "$UV_PROJECT_ENVIRONMENT/bin/hermes" plugins validate .'
+      - name: Run the full suite with Hermes
         working-directory: plugin
-        run: '"$UV_PROJECT_ENVIRONMENT/bin/python" -m unittest discover -s tests -p test_hermes_smoke.py -v'
+        run: 'HOME="$HERMES_HOME" "$UV_PROJECT_ENVIRONMENT/bin/python" -m unittest discover -s tests -v'

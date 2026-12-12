@@ -9,7 +9,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 CONNECTOR = "hermes-mobile-app-connector"
 SCHEMA_VERSION = 1
-ALGORITHM_VERSION = "0.12.0"
+ALGORITHM_VERSION = "1.0.0"
 DAY = timedelta(days=1)
 HOUR = timedelta(hours=1)
 PAYLOAD_TIME_TOLERANCE = timedelta(seconds=1)
@@ -19,9 +19,10 @@ TREND_METRICS = (
     "resting_heart_rate", "respiratory_rate", "vo2_max", "wrist_temperature",
 )
 VITALS_METRICS = ("respiratory_rate", "wrist_temperature")
+RECOVERY_METRICS = ("heart_rate_variability", "resting_heart_rate")
 KIND_METRICS = {
     "sleep": ("sleep",),
-    "recovery": ("sleep", "heart_rate_variability", "resting_heart_rate"),
+    "recovery": ("sleep", *RECOVERY_METRICS),
     "vitals": VITALS_METRICS,
     "heart_rate_dip": ("sleep", "heart_rate"),
     "overnight": ("sleep", "heart_rate", "heart_rate_variability"),
@@ -29,9 +30,20 @@ KIND_METRICS = {
     "workouts": ("workouts",),
     "trend": (),
     "patterns": ("sleep", "exercise_minutes"),
+    "score_history": (),
+    "changes": (),
+    "balance": (*RECOVERY_METRICS, "exercise_minutes"),
+}
+SCORE_HISTORY_METRICS = {
+    "sleep": KIND_METRICS["sleep"],
+    "recovery": RECOVERY_METRICS,
+    "strain": KIND_METRICS["strain"],
 }
 HISTORY_KINDS = {"trend", "patterns"}
+COMPLETE_DAY_KINDS = {"score_history", "changes", "balance"}
 SLEEP_TARGET_KINDS = {"sleep", "recovery"}
+CARDIO_LOAD_KINDS = {"strain", "balance"}
+BALANCE_DAYS = 28
 TRIMP_CURVES = ("banister_male", "banister_female")
 TERMINAL_CODES = {
     "failed": "request_failed",
@@ -49,6 +61,8 @@ TOOL_SCHEMA = {
         "Use overnight for sleep-window heart rate and SDNN heart rate variability. "
         "Mobile covers the requested wake date only. "
         "Use vitals for daily respiratory rate and wrist temperature relative to the prior 28 days. "
+        "For completed dates, use score_history for past scores, changes for sustained shifts in a metric, "
+        "and balance for activity load and next-day recovery. "
         "For a pending Mobile result, retry with its request_id "
         "and the same resolved date, timezone and options. "
         "If the result reports time_zone_mismatch, start a new request with the phone's time zone."
@@ -59,14 +73,14 @@ TOOL_SCHEMA = {
         "additionalProperties": False,
         "properties": {
             "kind": {"type": "string", "enum": list(KIND_METRICS)},
-            "date": {"type": "string", "format": "date", "description": "Inclusive date. Mobile defaults to today, or yesterday for trend and patterns."},
+            "date": {"type": "string", "format": "date", "description": "Inclusive date. Defaults to yesterday for trend, patterns, score_history, changes and balance, and today otherwise."},
             "timezone": {"type": "string", "description": "IANA time zone. Mobile defaults to server local time."},
-            "days": {"type": "integer", "minimum": 7, "maximum": 90, "description": "Trend and patterns only. Defaults to 28."},
+            "days": {"type": "integer", "minimum": 7, "maximum": 90, "description": "For trend, patterns and score_history. Defaults to 28. Score history allows up to 54."},
             "metric": {
-                "type": "string", "enum": list(TREND_METRICS),
-                "description": "Required for trend. For vitals, omit for both metrics or choose respiratory_rate or wrist_temperature.",
+                "type": "string", "enum": [*TREND_METRICS, "recovery", "strain"],
+                "description": "Required for trend, changes and score_history. Score history uses sleep, recovery or strain. Vitals accepts respiratory_rate or wrist_temperature and defaults to both.",
             },
-            "series": {"type": "boolean", "description": "Include daily points for trend."},
+            "series": {"type": "boolean", "description": "Include daily points for trend or score_history."},
             "include_vitals": {
                 "type": "boolean",
                 "description": (
@@ -81,21 +95,21 @@ TOOL_SCHEMA = {
             "target_hours": {
                 "type": "number", "minimum": 4, "maximum": 12,
                 "description": (
-                    "Sleep or recovery only. Set only if the user explicitly overrides the base sleep goal for this request. "
+                    "For sleep, recovery or sleep score history. Set only if the user explicitly overrides the base sleep goal. "
                     "The scoring target also accounts for sleep debt from the prior seven nights when available."
                 ),
             },
             "max_hr_bpm": {
                 "type": "integer", "minimum": 60, "maximum": 250,
-                "description": "Strain only. Opt in to cardio load using the user's explicitly supplied personal maximum heart rate in bpm. Never guess.",
+                "description": "For strain or balance. Opt in to cardio load using the user's explicitly supplied personal maximum heart rate in bpm. Never guess.",
             },
             "use_profile_peak": {
                 "type": "boolean",
-                "description": "Strain only. Set to true to use this profile's configured observed peak heart rate as a provisional maximum for cardio load. Omit max_hr_bpm.",
+                "description": "For strain or balance. Set to true to use this profile's configured observed peak heart rate as a provisional maximum for cardio load. Omit max_hr_bpm.",
             },
             "trimp_curve": {
                 "type": "string", "enum": list(TRIMP_CURVES),
-                "description": "Optional Banister TRIMP curve for strain with max_hr_bpm or use_profile_peak set to true. Use only when explicitly selected.",
+                "description": "Optional Banister TRIMP curve with max_hr_bpm or use_profile_peak set to true. Use only when explicitly selected.",
             },
             "device_id": {"type": "string", "minLength": 1, "maxLength": 128},
             "request_id": {"type": "string", "description": "Pending Mobile request UUID from health_analytics."},
@@ -150,6 +164,11 @@ def _valid_sleep_target(value):
     return type(value) in (int, float) and 4 <= value <= 12
 
 
+def _uses_sleep_goal(args):
+    kind = args["kind"]
+    return kind in SLEEP_TARGET_KINDS or (kind == "score_history" and args["metric"] == "sleep")
+
+
 def _validate(args):
     properties = TOOL_SCHEMA["parameters"]["properties"]
     if not isinstance(args, dict) or args.keys() - properties.keys():
@@ -157,13 +176,13 @@ def _validate(args):
     kind = args.get("kind")
     if not isinstance(kind, str) or kind not in KIND_METRICS:
         raise AnalyticsError("invalid_arguments")
-    if kind == "trend":
-        if args.get("metric") not in TREND_METRICS or type(args.get("series", False)) is not bool:
+    if kind in ("trend", "changes", "score_history"):
+        allowed = tuple(SCORE_HISTORY_METRICS) if kind == "score_history" else TREND_METRICS
+        if args.get("metric") not in allowed:
             raise AnalyticsError("invalid_arguments")
-    elif kind == "vitals":
-        if "series" in args or ("metric" in args and args["metric"] not in VITALS_METRICS):
-            raise AnalyticsError("invalid_arguments")
-    elif {"metric", "series"} & args.keys():
+    elif "metric" in args and (kind != "vitals" or args["metric"] not in VITALS_METRICS):
+        raise AnalyticsError("invalid_arguments")
+    if "series" in args and (kind not in ("trend", "score_history") or type(args["series"]) is not bool):
         raise AnalyticsError("invalid_arguments")
     if "include_vitals" in args and (kind != "recovery" or type(args["include_vitals"]) is not bool):
         raise AnalyticsError("invalid_arguments")
@@ -171,15 +190,16 @@ def _validate(args):
         raise AnalyticsError("invalid_arguments")
     if "days" in args:
         days = args["days"]
-        if kind not in HISTORY_KINDS or type(days) is not int or not 7 <= days <= 90:
+        maximum = 54 if kind == "score_history" else 90
+        if (kind not in HISTORY_KINDS and kind != "score_history") or type(days) is not int or not 7 <= days <= maximum:
             raise AnalyticsError("invalid_arguments")
-    if "target_hours" in args and (kind not in SLEEP_TARGET_KINDS or not _valid_sleep_target(args["target_hours"])):
+    if "target_hours" in args and (not _uses_sleep_goal(args) or not _valid_sleep_target(args["target_hours"])):
         raise AnalyticsError("invalid_arguments")
     use_profile_peak = args.get("use_profile_peak", False)
-    if "use_profile_peak" in args and (kind != "strain" or type(use_profile_peak) is not bool):
+    if "use_profile_peak" in args and (kind not in CARDIO_LOAD_KINDS or type(use_profile_peak) is not bool):
         raise AnalyticsError("invalid_arguments")
     has_max_hr = "max_hr_bpm" in args
-    if has_max_hr and (kind != "strain" or use_profile_peak or not _valid_max_hr(args["max_hr_bpm"])):
+    if has_max_hr and (kind not in CARDIO_LOAD_KINDS or use_profile_peak or not _valid_max_hr(args["max_hr_bpm"])):
         raise AnalyticsError("invalid_arguments")
     if "trimp_curve" in args and (
         not (has_max_hr or use_profile_peak) or args["trimp_curve"] not in TRIMP_CURVES
@@ -212,7 +232,7 @@ def _validate(args):
 
 
 def _with_sleep_goal(ctx, args):
-    if args["kind"] not in SLEEP_TARGET_KINDS or "target_hours" in args:
+    if not _uses_sleep_goal(args) or "target_hours" in args:
         return args
     missing = object()
     goal = ctx.get_config("sleep_goal_hours", missing)
@@ -357,13 +377,23 @@ def _result_payload(receipt, start, end, received_at, zone, interval):
 
 def _wanted_metrics(args):
     kind = args["kind"]
-    if kind == "trend" or (kind == "vitals" and "metric" in args):
+    if kind in ("trend", "changes") or (kind == "vitals" and "metric" in args):
         return (args["metric"],)
+    if kind == "score_history":
+        return SCORE_HISTORY_METRICS[args["metric"]]
     if args.get("include_vitals"):
         return (*KIND_METRICS[kind], *VITALS_METRICS)
     if "max_hr_bpm" in args or args.get("use_profile_peak"):
+        if kind == "balance":
+            return (*RECOVERY_METRICS, "workouts")
         return (*KIND_METRICS[kind], "resting_heart_rate", "workouts")
     return KIND_METRICS[kind]
+
+
+def _has_balance_access(metrics, wanted):
+    if "workouts" in wanted:
+        return "workouts" in metrics and "resting_heart_rate" in metrics
+    return "exercise_minutes" in metrics and any(signal in metrics for signal in RECOVERY_METRICS)
 
 
 def _lookback(args, metrics, *, mobile=False):
@@ -374,18 +404,26 @@ def _lookback(args, metrics, *, mobile=False):
         return 0
     if kind == "heart_rate_dip":
         return 1
+    if kind == "changes":
+        return 41
 
     from .scores import DEBT_NIGHTS, PRIOR_DAYS
 
     if kind == "overnight":
         return 0 if mobile else PRIOR_DAYS
-    if (
-        kind in SLEEP_TARGET_KINDS and "sleep" in metrics
-        and "target_hours" not in args and "sleep_goal_hours" not in args
-    ):
-        # Estimating the base goal for D-7 needs the preceding 28 nights.
-        return DEBT_NIGHTS + PRIOR_DAYS
-    return PRIOR_DAYS
+    if kind == "balance":
+        # The earliest workout is a day before the earliest recovery score.
+        first_scored_offset = BALANCE_DAYS if "max_hr_bpm" in args else BALANCE_DAYS - 1
+        return first_scored_offset + PRIOR_DAYS
+    warmup = PRIOR_DAYS
+    if _uses_sleep_goal(args):
+        fixed_goal = "target_hours" in args or "sleep_goal_hours" in args
+        if fixed_goal and kind == "score_history":
+            warmup = DEBT_NIGHTS
+        elif not fixed_goal and "sleep" in metrics:
+            # Estimating the base goal for D-7 needs the preceding 28 nights.
+            warmup += DEBT_NIGHTS
+    return warmup + args.get("days", 28) - 1 if kind == "score_history" else warmup
 
 
 def _hourly_heart_rates(buckets, series, start, cutoff, zone):
@@ -461,6 +499,33 @@ def _daily_analytics(args, rows, day, *, sessions=None, complete=False):
     if kind == "vitals":
         return scores.vitals(rows, day, _wanted_metrics(args))
     goal = args.get("sleep_goal_hours")
+    if kind == "score_history":
+        from .longitudinal import score_history
+
+        data = score_history(
+            rows, day, args["metric"], days=args.get("days", 28), series=args.get("series", False),
+            target_hours=args.get("target_hours", goal),
+        )
+        if goal is not None:
+            data["target_source"] = "profile"
+        return data
+    if kind == "changes":
+        from .longitudinal import changes
+
+        return changes(rows, day, args["metric"])
+    if kind == "balance":
+        from .balance import balance
+
+        maximum = args.get("max_hr_bpm")
+        data = balance(
+            rows, day, sessions=sessions, complete=complete, max_hr_bpm=maximum,
+            trimp_curve=args.get("trimp_curve"),
+        )
+        if maximum is not None:
+            data["exposure"]["reference"]["max_hr_source"] = (
+                "profile_observed_peak" if args.get("use_profile_peak") else "explicit_max_hr"
+            )
+        return data
     data = scores.daily(kind, rows, day, target_hours=args.get("target_hours", goal))
     if goal is not None:
         target = data["target"] if kind == "sleep" else data["components"]["sleep"]["target"]
@@ -510,9 +575,13 @@ def _analytics(args, payload, metrics, first, day, zone, cutoff):
             quality.add("invalid_summary_end")
         else:
             session_zone = _summary_zone(payload.get("time_zone"), zone, first, day, quality)
+            if kind == "balance":
+                session_window = (day - timedelta(days=BALANCE_DAYS), day - DAY)
+            else:
+                session_window = (day - timedelta(days=27), day)
             sessions, complete = _normalize_sessions(
                 payload.get("workouts"), first, day, session_zone, min(cutoff, payload_end),
-                quality, total=payload.get("workouts_count"),
+                quality, total=payload.get("workouts_count"), session_window=session_window,
             )
         flags = sorted(quality)
 
@@ -542,10 +611,13 @@ def _apply(ctx, args, envelope, source, session_id):
     kind = args["kind"]
     hourly = kind in ("heart_rate_dip", "overnight")
     interval = "hour" if hourly else "day"
-    day = day or (today - DAY if kind in HISTORY_KINDS else today)
+    day = day or (today - DAY if kind in HISTORY_KINDS or kind in COMPLETE_DAY_KINDS else today)
     if day > today:
         raise AnalyticsError("future_date")
     wanted = _wanted_metrics(args)
+    # A profile goal narrows the initial range for sleep score history.
+    if kind == "score_history":
+        args = _with_sleep_goal(ctx, args)
     lookback = _lookback(args, (), mobile=True)
     try:
         first = day - timedelta(days=lookback)
@@ -557,7 +629,8 @@ def _apply(ctx, args, envelope, source, session_id):
     cutoff = min(now.replace(microsecond=0), next_midnight)
     if day_start >= next_midnight:
         raise AnalyticsError("invalid_date")
-    args = _with_sleep_goal(ctx, args)
+    if kind in SLEEP_TARGET_KINDS:
+        args = _with_sleep_goal(ctx, args)
     if args.get("use_profile_peak"):
         args = _with_profile_peak(ctx, args)
 
@@ -571,7 +644,11 @@ def _apply(ctx, args, envelope, source, session_id):
 
     def set_end(end):
         as_of = end.astimezone(zone).isoformat()
-        date_range.update(end=as_of, as_of=as_of, partial=end < next_midnight)
+        partial = end < next_midnight
+        date_range.update(end=as_of, as_of=as_of, partial=partial)
+        if partial and kind in COMPLETE_DAY_KINDS:
+            envelope["quality_flags"] = ["incomplete_day"]
+            raise AnalyticsError("incomplete_day", "unavailable")
 
     set_end(cutoff)
     if not ctx.has_plugin(CONNECTOR):
@@ -584,9 +661,15 @@ def _apply(ctx, args, envelope, source, session_id):
     selected = args.get("device_id")
     candidates = {key: scope for key, scope in scopes.items() if selected is None or key == selected}
     required = {"sleep", "heart_rate"} if hourly else set()
-    choices = [key for key, scope in candidates.items() if required <= scope and scope.intersection(wanted)]
+    if kind == "patterns":
+        required.add("sleep")
+    choices = [
+        key for key, scope in candidates.items()
+        if required <= scope and scope.intersection(wanted)
+        and (kind != "balance" or _has_balance_access(scope, wanted))
+    ]
     if not choices:
-        if hourly and len(candidates) == 1:
+        if (required or kind == "balance") and len(candidates) == 1:
             scope = next(iter(candidates.values()))
             envelope["missing_categories"] = [metric for metric in wanted if metric not in scope]
         raise AnalyticsError("no_health_access", "unavailable")
@@ -633,6 +716,8 @@ def _apply(ctx, args, envelope, source, session_id):
     if isinstance(status, str) and status in TERMINAL_CODES:
         raise AnalyticsError(TERMINAL_CODES[status], "unavailable")
     payload, observed = _result_payload(receipt, start, end, received_at, zone, interval)
+    if kind in COMPLETE_DAY_KINDS:
+        set_end(min(end, _instant(payload["end"])))
     if observed is not None:
         envelope["provenance"]["observed_at"] = observed.isoformat()
     if hourly:
@@ -685,6 +770,10 @@ def health_analytics(ctx, args, *, registered_source=None, session_id=None):
         if source == "mobile":
             envelope["provenance"]["source"] = "hermes_mobile_health_summary"
         _apply(ctx, args, envelope, source, session_id)
+        if envelope["status"] == "ok":
+            from .quality import attach_quality
+
+            attach_quality(envelope)
         return json.dumps(envelope, separators=(",", ":"), allow_nan=False)
     except AnalyticsError as error:
         envelope.update(status=error.status, code=error.code)

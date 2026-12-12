@@ -164,6 +164,33 @@ class CardioLoadTests(unittest.TestCase):
                     self.assertEqual(comparison["prior_21d"]["per_week"], 2.0)
                     json.dumps(result, allow_nan=False)
 
+    def test_connector_sessions_distinguish_reference_days_from_out_of_request_starts(self):
+        cutoff = datetime.combine(DAY + timedelta(days=1), time.min, timezone.utc)
+        for offset, expected_total, expected_flags in (
+            (28, 15.0, set()),
+            (29, None, {"invalid_workout_bounds"}),
+            (-1, None, {"invalid_workout_bounds"}),
+        ):
+            with self.subTest(workout_day=ago(offset)):
+                entries = [
+                    {
+                        "start": datetime.combine(day, time(9), timezone.utc).isoformat(),
+                        "duration_minutes": 30,
+                        "statistics": {"heart_rate_bpm": {"average": 120}},
+                    }
+                    for day in (DAY, ago(offset))
+                ]
+                flags = set()
+                sessions, complete = _normalize_sessions(
+                    entries, ago(28), DAY, timezone.utc, cutoff, flags,
+                    session_window=(ago(27), DAY),
+                )
+                self.assertEqual(set(sessions), {DAY})
+                self.assertEqual(flags, expected_flags)
+                self.assertEqual(complete, not expected_flags)
+                result = cardio_load(resting_rows(), sessions, DAY, MAX_HR, complete=complete)
+                self.assertEqual(result["total"], expected_total)
+
     def test_reference_requires_fourteen_positive_readings_and_room_below_max(self):
         for rows, count, reason in (
             (resting_rows(count=13), 13, "insufficient_rhr_history"),

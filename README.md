@@ -1,6 +1,6 @@
 # Hermes Health Analytics
 
-Ask Hermes how last night's sleep compares with your usual nights, how far today's resting heart rate is from baseline, or how your recorded fitness has changed over 90 days. This standalone Python plugin calculates the numbers on the Hermes host and returns versioned JSON through one tool, `health_analytics`.
+Ask Hermes how last night's sleep compares with your usual nights, whether higher exercise volume tends to precede lower recovery scores, or how your recorded fitness has changed over 90 days. This standalone Python plugin calculates the numbers on the Hermes host and returns versioned JSON through one tool, `health_analytics`.
 
 By default it reads Apple Health data through the official [Hermes Mobile connector](https://hermesagent.com/marketplace/hermes-mobile-app-connector). Profiles already using [Hermes Conduit](https://github.com/kaishi00/hermes-conduit-notifier) can explicitly select their synced summaries instead. No particular watch, data export, new server, API key or extra Python package is required. Available measurements depend on the phone, sources and permissions.
 
@@ -8,7 +8,7 @@ By default it reads Apple Health data through the official [Hermes Mobile connec
 
 ## Set up in a private profile
 
-1. Use Hermes Agent with the official `hermes-mobile-app-connector` 2.0.3 or compatible, enabled in the same profile. This release targets Hermes ≥0.23.6 and has been exercised on Hermes 1.0.1. If missing, install the connector with `hermes plugins install hermes-mobile-app-connector`.
+1. Use Hermes Agent with the official `hermes-mobile-app-connector` 2.0.3 or compatible, enabled in the same profile. This release targets Hermes ≥0.23.6 and has been exercised on Hermes 0.23.6 and 1.0.1. If missing, install the connector with `hermes plugins install hermes-mobile-app-connector`.
 2. In Hermes on iPhone, open Settings → Device Access, select that agent and grant Health **read** access only for desired categories. Allow the corresponding reads in Apple Health. Keep Health write access off unless another workflow needs it.
 3. Review and install the plugin in the same profile. The local install below assumes a clean checkout and the default profile. For a named profile, replace the first path with `$HOME/.hermes/profiles/NAME` using the existing profile's exact directory. This explicitly selects the destination for both the files and the enable command. The copy stops if the plugin directory exists.
 
@@ -18,7 +18,7 @@ dest="$HERMES_HOME/plugins/hermes-health-analytics"
 test -d "$HERMES_HOME" &&
   mkdir -p "$HERMES_HOME/plugins" &&
   mkdir "$dest" &&
-  cp -R plugin.yaml __init__.py health_analytics skills "$dest/" &&
+  cp -R plugin.yaml __init__.py health_analytics skills LICENSE "$dest/" &&
   hermes plugins enable hermes-health-analytics
 ```
 
@@ -57,6 +57,9 @@ Conduit requires a main conversation with a session ID. The plugin refuses deleg
 | `workouts` | Workouts | Sessions starting that day, duration, mean/peak HR and effort × minutes when available |
 | `trend` | One metric | Distribution, coverage and change between first and last thirds, optional observed daily points |
 | `patterns` | Sleep, exercise minutes | Weekend vs weekday sleep, duration variability and associations with the next sleep duration and efficiency |
+| `score_history` | Sleep, daily heart signals or activity according to the requested score | Historical sleep, recovery or strain scores and their measurement basis |
+| `changes` | One raw trend metric | Two weeks compared separately with four earlier weeks |
+| `balance` | Daily heart signals and exercise minutes, or recorded workouts with a selected maximum heart rate | Load and next-day recovery, with paired coverage and rank correlations |
 
 Daily questions default to today. History ends yesterday by default. Supply an inclusive ISO `date` and a device-matching IANA `timezone` when needed. Without a zone, Mobile uses the server calendar for the request and Conduit uses the synced device calendar. The phone groups buckets in its own zone. If a request fails with `time_zone_mismatch`, use the device's zone in a fresh request.
 
@@ -74,15 +77,33 @@ Each of these examples is a separate tool request.
 {"kind":"patterns","days":28}
 ```
 
-- `target_hours` overrides the **base goal** for one sleep or recovery request (4–12 hours). The tool applies any eligible debt adjustment itself. Sleep has zero weight in the recovery score.
-- `days` is for trend and patterns (7–90, default 28). Trend requires one `metric` from `sleep`, `exercise_minutes`, `active_energy`, `steps`, `heart_rate_variability`, `resting_heart_rate`, `respiratory_rate`, `vo2_max` or `wrist_temperature`. Only trend accepts `series: true`.
-- With multiple eligible devices, supply the intended `device_id` from `mobile_devices` or the configured Conduit overview. Results are never mixed across phones. Select an Apple Health device. Hermes Mobile also serves Android and does not certify the underlying measurement method.
+- `target_hours` overrides the **base goal** for one sleep, recovery or sleep score history request (4–12 hours). The tool applies any eligible debt adjustment itself. Sleep has zero weight in the recovery score.
+- `trend` and `patterns` accept 7–90 `days` (default 28). Both `trend` and `changes` require a `metric` from `sleep`, `exercise_minutes`, `active_energy`, `steps`, `heart_rate_variability`, `resting_heart_rate`, `respiratory_rate`, `vo2_max` or `wrist_temperature`. Use `series: true` for individual dates in `trend` or `score_history`.
+- With multiple eligible devices, supply the intended `device_id` in a private session. A connector device listing may include other shared categories and device names. Results are never mixed across phones. Select an Apple Health device. Hermes Mobile also serves Android and does not certify the underlying measurement method.
+
+### Check changes over time
+
+The following requests default to yesterday. Supply a closed local end date if a sync is behind. A day without a reading stays missing.
+
+| Question | Tool arguments |
+|---|---|
+| How have my recovery scores changed over four weeks? | `{"kind":"score_history","metric":"recovery"}` |
+| What was each night's sleep score last week? | `{"kind":"score_history","metric":"sleep","days":7,"series":true}` |
+| Has my resting heart rate stayed above its usual range? | `{"kind":"changes","metric":"resting_heart_rate"}` |
+| How does my exercise volume relate to next-day recovery? | `{"kind":"balance"}` |
+| Compare recorded workout load with next-day recovery using my saved peak. | `{"kind":"balance","use_profile_peak":true}` |
+
+Choose `score_history` for `sleep`, `recovery` or `strain` over 7–54 days (default 28). Each day uses its own preceding observations. The selected fixed sleep goal applies to the whole request. Automatic goals are recomputed per night. A change in available signals can change what a score measures. See `basis_counts` and `mixed_bases`. The tool withholds the trend difference when the basis changes. For sleep, check `fallback_target_n` and `incomplete_debt_n` for dates with a default goal or insufficient debt history. Use `trend` for up to 90 days of a raw metric.
+
+Use `changes` with a single raw trend metric. Two successive seven-day medians must both be above the prior upper quartile or both below the lower quartile for a sustained shift. Sparse data or a flat reference can prevent this comparison.
+
+`balance` matches 28 days of activity to the following days' recovery scores. It separates days scored with both heart signals from days scored with only one. In exercise mode it also checks seven-day totals. For cardiovascular load, explicitly select a maximum or saved peak using the same options as `strain`. A day without a recorded workout cannot establish a rest day. Check sample counts. Even a strong association cannot establish causality or prescribe a training load. See [methods and limitations](docs/METHODS.md#longitudinal-analytics).
 
 ### Save a sleep goal
 
-To use the same goal across sessions, set `sleep_goal_hours` under `plugins.entries.hermes-health-analytics.settings` in the private profile's `config.yaml`. Use a number from 4 to 12 in decimal hours. For example, `sleep_goal_hours: 8.25` means 8 hours 15 minutes. Hermes stores the setting in plain text and includes the goal in sleep and recovery results. The plugin does not send it to either connector or sync it with another app.
+To use the same goal across sessions, set `sleep_goal_hours` under `plugins.entries.hermes-health-analytics.settings` in the private profile's `config.yaml`. Use a number from 4 to 12 in decimal hours. For example, `sleep_goal_hours: 8.25` means 8 hours 15 minutes. Hermes stores the setting in plain text and includes the goal in sleep, sleep history and recovery results. The plugin does not send it to either connector or sync it with another app.
 
-Omit `target_hours` to use the saved goal. The returned `target` identifies its source as `profile`. To restore automatic estimation, remove `sleep_goal_hours`. Historical requests use the current goal across the window. To repeat a calculation after changing your goal, pass the original fixed base goal as `target_hours` with the same observations. Keep the settings unchanged while a Mobile request is pending. Changing goal mode can change the requested dates and require a fresh query.
+Omit `target_hours` to use the saved goal. The returned `target.source` identifies a saved goal as `profile`. Sleep history uses `target_source` and reports the fixed `target_hours`. To restore automatic estimation, remove `sleep_goal_hours`. Historical requests use the current goal across the window. To repeat a calculation after changing your goal, pass the original fixed base goal as `target_hours` with the same observations. Keep the settings unchanged while a Mobile request is pending. Changing goal mode can change the requested dates and require a fresh query.
 
 ### Understand a sleep score
 
@@ -132,7 +153,7 @@ Mobile returns the requested night from one hourly summary. Its hourly query lim
 
 Some devices supply individual HRV measurements without hourly HRV averages. **Only if you want to use detailed Conduit readings**, ask Hermes to use `{"kind":"overnight","use_hrv_samples":true}`. This requires detailed Heart sharing. The tool reports a median of short SDNN recordings in milliseconds. Missing or sparse HRV remains null. See [overnight methods and limitations](docs/METHODS.md#overnight-heart-rate-and-hrv).
 
-For a null HRV value, check `hrv_sdnn.method`, `observed_n` and `both_halves`. The calculation needs at least three observations spread across both halves of the night. A detailed request can return `hrv_samples_unavailable` when sharing is off, the response is truncated or several recording sources are present. The default request still works with hourly summaries alone.
+For a null HRV value, check `hrv_sdnn.method`, `observed_n` and `both_halves`. The calculation needs at least three observations across both halves of the night, with the first and last midpoints at least a quarter of the night apart. A detailed request can return `hrv_samples_unavailable` when sharing is off, the response is truncated or several recording sources are present. The default request still works with hourly summaries alone.
 
 ### Compare respiratory rate and wrist temperature
 
@@ -162,7 +183,7 @@ Supply a personal maximum heart rate from a reliable assessment on a strain requ
 
 The usual 0–100 activity percentile stays in `data.score`. The separate `data.cardio_load` estimate uses recorded workouts and the median resting heart rate from at least 14 of the prior 28 days. It reports each session on the selected date and compares the last seven days with the preceding three weeks on a per-week basis. The calculation uses workout summaries on either connector. It needs no detailed readings or Conduit update.
 
-- `max_hr_bpm` accepts a whole number from 60 to 250 on `strain` only. The default estimate is minutes weighted by the fraction of heart rate reserve used.
+- `max_hr_bpm` accepts a whole number from 60 to 250 on `strain` or `balance`. The default estimate is minutes weighted by the fraction of heart rate reserve used.
 - For a Banister training impulse estimate in arbitrary units, also specify `trimp_curve` as `banister_male` or `banister_female`. These select two published coefficient sets. Choose a curve explicitly and keep it consistent across comparisons. The plugin never infers one.
 - A missing or unreliable input can leave a session or group total null. Check the coverage and quality flags. Compare like units and references. Workout averages cannot establish time spent in heart rate zones or the muscular load of lifting.
 
@@ -174,7 +195,7 @@ If you only have a workout peak, you can choose to use it for a provisional esti
 {"kind":"strain","use_profile_peak":true}
 ```
 
-The result marks `data.cardio_load.reference.max_hr_source` as `profile_observed_peak` and includes `observed_peak_proxy` in `data.cardio_load.flags`. A workout peak may differ from your physiological maximum. For a single calculation with a known maximum, pass `max_hr_bpm` alone. This yields `explicit_max_hr` and leaves the profile unchanged. Supplying a maximum while requesting the saved peak is an error.
+A strain result marks `data.cardio_load.reference.max_hr_source` as `profile_observed_peak` and includes `observed_peak_proxy` in `data.cardio_load.flags`. For `balance`, the source appears in `data.exposure.reference.max_hr_source`. A workout peak may differ from your physiological maximum. For a single calculation with a known maximum, pass `max_hr_bpm` alone. This yields `explicit_max_hr` and leaves the profile unchanged. Supplying a maximum while requesting the saved peak is an error.
 
 If you request a saved peak and none is configured, the tool returns `profile_peak_unavailable`. A configured value outside the integer range gives `invalid_profile_peak`. Neither case sends a health request. When resuming a pending Mobile call, the calculation uses the current setting.
 
@@ -186,7 +207,9 @@ Within `cardio_load`, `reference.prior_n` counts prior days with a resting heart
 
 ## Read the contract
 
-Schema version 1 and algorithm version 0.12.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+Schema version 1 and algorithm version 1.0.0 identify the output contract and calculations separately. Every handler result includes `status`, `kind`, `date`, `range`, `provenance`, `missing_categories`, `quality_flags` and `data`. Hermes can reject invalid tool calls before the handler runs.
+
+For a successful call, check `evidence.availability` (`available`, `partial` or `unavailable`), `limitations` and any `score_basis`. These describe the inputs. For example, `opposing_signals` means a middle recovery score can hide contrasting HRV and resting heart rate contributions. `data.quality.leave_one_out_points` shows how the score would change without each input. `sleep_below_target` flags short sleep separately.
 
 - `ok` means a response was processed. Read `data` for coverage, missing values and component information. A null score means the required evidence was absent. Zero is a value. `missing_categories` identifies categories outside the current grant. Shared categories can still lack observations. Daily scores range from 0 to 100. Only strain interprets higher values as more volume. Confidence is a qualitative limitation, never a calibrated probability.
 - `range.start_date` and `end_date` include any reference days. The timestamp `end` is exclusive. `partial` marks an incomplete period. `as_of` is the data cutoff and `provenance.observed_at` is the phone response or Conduit sync time. Sleep is assigned to the date the night ends. Mobile requests include a leading day when reading sleep.
@@ -195,7 +218,9 @@ Schema version 1 and algorithm version 0.12.0 identify the output contract and c
 
 ## Privacy and boundaries
 
-Sleep scoring uses 28 prior dates with a saved or explicit base goal and up to 35 with automatic estimation. In recovery, Conduit requests only the preceding 28 dates plus the selected date for heart metrics and any requested vitals. Mobile uses one shared date range for every granted metric in a request, including an extra boundary day for sleep. Standalone `vitals` uses 29 dates on both connectors. Recovery and vitals baselines always use 28 prior dates.
+A daily sleep request uses 28 prior dates with a saved or explicit base goal and up to 35 with automatic estimation. In recovery, Conduit requests only the preceding 28 dates plus the selected date for heart metrics and any requested vitals. Mobile uses one shared date range for every granted metric in a request, including an extra boundary day for sleep. Standalone `vitals` uses 29 dates on both connectors. Recovery and vitals baselines always use 28 prior dates.
+
+`score_history` includes seven prior nights for a fixed sleep goal, 35 for an automatic goal or 28 prior dates for other scores. The longest sleep history spans 90 dates on Mobile. `changes` compares 42 dates, with an extra leading date for Mobile sleep. `balance` uses 56 dates for exercise or 57 for cardiovascular load, including baseline dates. Mobile can return workouts across that shared range. The calculation uses only the 28 exposure dates. Conduit restricts the workout read to those dates.
 
 The default source calls only `mobile_devices`, `mobile_health_summary` and `mobile_request_result` through Hermes. It intersects categories with current grants and checks returned access again. The optional source calls only `conduit_health` for its permission and freshness overview and relevant daily, hourly, sleep or workout summaries. It rechecks the overview before returning results. That overview includes metadata about other shared categories, which the plugin discards.
 
@@ -218,4 +243,4 @@ python3 -m unittest discover -s tests -v
 hermes plugins validate . --install-deps
 ```
 
-With Hermes importable, the suite also discovers the plugin in a temporary home and dispatches a request to a synthetic connector. Without Hermes that test is skipped. The [CI workflow](.github/workflows/ci.yml) runs the lightweight suite and a Hermes integration job. See the [release checklist and catalog template](docs/SUBMISSION.md). Licensed under [MIT](LICENSE).
+With Hermes importable, the suite also discovers the plugin in a temporary home and dispatches a request to a synthetic connector. Without Hermes that test is skipped. The [CI workflow](.github/workflows/ci.yml) runs the lightweight suite and two pinned Hermes integration jobs. See the [release notes and acceptance checks](docs/RELEASE.md) and the [release checklist and catalog template](docs/SUBMISSION.md). Licensed under [MIT](LICENSE).

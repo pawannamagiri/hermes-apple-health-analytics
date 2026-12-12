@@ -68,8 +68,11 @@ def _observations(rows, dates, metric):
     observations = {}
     for observed_date in dates:
         value = rows.get(observed_date, {}).get(metric)
-        if value is not None and isfinite(value):
-            observations[observed_date] = value
+        if value is None or not isfinite(value):
+            continue
+        if metric == "sleep" and not 0 < value <= 24:
+            continue
+        observations[observed_date] = value
     return observations
 
 

@@ -12,6 +12,7 @@ from health_analytics.mobile import AnalyticsError, health_analytics
 
 NOW = datetime(2026, 3, 9, 2, tzinfo=UTC)
 DAY = date(2026, 3, 8)
+COMPLETED_DAY = DAY - timedelta(days=1)
 SYNC = "2026-03-09T01:00:00Z"
 DEVICE_ID = "synthetic-device"
 DEVICE_NAME = "private device name"
@@ -137,6 +138,13 @@ class ConduitTests(unittest.TestCase):
     def assert_actions(self, ctx, *actions):
         self.assertEqual([(name, session) for name, session, _ in ctx.calls], [("conduit_health", SESSION)] * len(actions))
         self.assertEqual([query["action"] for _, _, query in ctx.calls], list(actions))
+
+    def longitudinal(self, ctx, kind, *, day=COMPLETED_DAY, **options):
+        with patch("health_analytics.mobile._now", return_value=NOW):
+            raw = health_analytics(ctx, {"kind": kind, "date": day.isoformat(), **options}, session_id=SESSION)
+        for private in (DEVICE_ID, DEVICE_NAME, "private source"):
+            self.assertNotIn(private, raw)
+        return json.loads(raw)
 
     def test_live_session_and_matching_snapshot_required(self):
         for key, value in (
@@ -692,19 +700,21 @@ class ConduitTests(unittest.TestCase):
             "days": [
                 {"date": (DAY - timedelta(days=offset)).isoformat(), "resting_heart_rate": {"avg": 60},
                  "exercise_time": 20, "heart_rate": "private source"}
-                for offset in range(1, 15)
+                for offset in (*range(1, 14), 28)
             ],
         }
         ctx.responses["workouts"] = {"workouts": [
-            {"start": "2026-03-02T02:00:00Z", "duration_min": 20, "avg_heart_rate": 125},
+            {"start": "2026-02-09T02:00:00-06:00", "duration_min": 20, "avg_heart_rate": 125},
             {"start": "2026-03-08T19:30:00-05:00", "end": "2026-03-08T20:00:00-05:00",
              "duration_min": 30, "avg_heart_rate": 125, "activity": "cycling", "source": "private source"},
         ]}
         result = self.apply(ctx, "strain", max_hr_bpm=190, trimp_curve="banister_female")
         self.assert_actions(ctx, "overview", "daily", "workouts", "overview")
-        dates = {"device": DEVICE_ID, "from": "2026-02-08", "to": "2026-03-08"}
-        self.assertEqual(ctx.calls[1][2], {"action": "daily", "metrics": ["resting_heart_rate"], **dates})
-        self.assertEqual(ctx.calls[2][2], {"action": "workouts", **dates})
+        scope = {"device": DEVICE_ID, "to": "2026-03-08"}
+        self.assertEqual(ctx.calls[1][2], {
+            "action": "daily", "from": "2026-02-08", "metrics": ["resting_heart_rate"], **scope,
+        })
+        self.assertEqual(ctx.calls[2][2], {"action": "workouts", "from": "2026-02-09", **scope})
         self.assertEqual(result["provenance"]["metrics"], ["resting_heart_rate", "workouts"])
         self.assertEqual(result["missing_categories"], ["exercise_minutes", "active_energy"])
         self.assertEqual(result["quality_flags"], ["incomplete_day"])
@@ -778,29 +788,202 @@ class ConduitTests(unittest.TestCase):
             self.apply(ctx, "strain", max_hr_bpm=190)
         self.assert_actions(ctx, "overview", "daily", "workouts", "overview")
 
-    def test_histories_keep_unsynced_dates_missing_and_request_only_shared_metrics(self):
+    def test_trend_keeps_unsynced_dates_missing_and_requests_only_shared_metrics(self):
         stale = "2026-03-07T12:00:00Z (1 days ago)"
-        for kind, options in (("trend", {"metric": "exercise_minutes", "series": True}), ("patterns", {})):
-            with self.subTest(kind=kind):
-                ctx = Conduit(device("activity", last_sync=stale))
-                ctx.responses["daily"] = {
-                    "units": {"exercise_time": "min"}, "days": [{"date": "2026-03-07", "exercise_time": 0}],
-                }
-                result = self.apply(ctx, kind, day=DAY, days=7, **options)
-                self.assert_actions(ctx, "overview", "daily", "overview")
-                self.assertEqual(ctx.calls[1][2]["metrics"], ["exercise_time"])
-                self.assertEqual(ctx.calls[1][2]["to"], "2026-03-07")
-                self.assertEqual(result["quality_flags"], ["incomplete_day", "stale_sync"])
-                self.assertTrue(result["range"]["partial"])
-                if kind == "trend":
-                    self.assertEqual(result["data"]["coverage"], {"n": 1, "expected": 7, "missing": 6})
-                    self.assertEqual(result["data"]["series"], [{"date": "2026-03-07", "value": 0}])
-                else:
-                    self.assertEqual(result["missing_categories"], ["sleep"])
+        ctx = Conduit(device("activity", last_sync=stale))
+        ctx.responses["daily"] = {
+            "units": {"exercise_time": "min"}, "days": [{"date": "2026-03-07", "exercise_time": 0}],
+        }
+        result = self.apply(ctx, "trend", day=DAY, days=7, metric="exercise_minutes", series=True)
+        self.assert_actions(ctx, "overview", "daily", "overview")
+        self.assertEqual(ctx.calls[1][2]["metrics"], ["exercise_time"])
+        self.assertEqual(ctx.calls[1][2]["to"], "2026-03-07")
+        self.assertEqual(result["quality_flags"], ["incomplete_day", "stale_sync"])
+        self.assertTrue(result["range"]["partial"])
+        self.assertEqual(result["data"]["coverage"], {"n": 1, "expected": 7, "missing": 6})
+        self.assertEqual(result["data"]["series"], [{"date": "2026-03-07", "value": 0}])
         ctx = Conduit(device("sleep", last_sync=stale))
         with self.assertRaisesRegex(AnalyticsError, "date_not_synced"):
             self.apply(ctx, "sleep")
         self.assert_actions(ctx, "overview")
+
+    def test_patterns_requires_sleep_access_on_the_selected_device(self):
+        activity = device("activity", id="activity-device")
+        ctx = Conduit(activity)
+        with self.assertRaisesRegex(AnalyticsError, "no_health_access"):
+            self.apply(ctx, "patterns", days=90)
+        self.assert_actions(ctx, "overview")
+
+        ctx = Conduit(device("sleep"), activity)
+        with self.assertRaisesRegex(AnalyticsError, "no_health_access"):
+            self.apply(ctx, "patterns", device_id=activity["id"])
+        self.assert_actions(ctx, "overview")
+
+        ctx.calls.clear()
+        ctx.responses["sleep"] = {"unit": "min", "nights": [{"night_ending": "2026-03-07", "asleep": 420}]}
+        result = self.apply(ctx, "patterns")
+        self.assert_actions(ctx, "overview", "sleep", "overview")
+        self.assertEqual(result["provenance"]["metrics"], ["sleep"])
+        self.assertEqual(result["missing_categories"], ["exercise_minutes"])
+        self.assertEqual(result["data"]["sleep_variability"]["median"], 7)
+
+        ctx.calls.clear()
+        ctx.after = {"ok": True, "devices": [device("activity")]}
+        with self.assertRaisesRegex(AnalyticsError, "no_health_access"):
+            self.apply(ctx, "patterns")
+        self.assert_actions(ctx, "overview", "sleep", "overview")
+
+    def test_score_history_uses_only_the_selected_scores_daily_inputs(self):
+        ctx = Conduit(device("sleep", "heart", "activity", "workouts"))
+        for options in ({}, {"metric": "steps"}):
+            result = self.longitudinal(ctx, "score_history", **options)
+            self.assertEqual(result.get("code"), "invalid_arguments", result)
+        self.assert_actions(ctx)
+
+        ctx.responses["daily"] = {
+            "units": {HRV: "ms", "resting_heart_rate": "count/min", "exercise_time": "min", "active_energy": "kcal"},
+            "days": [
+                {"date": (COMPLETED_DAY - timedelta(days=offset)).isoformat(), HRV: {"avg": 42},
+                 "resting_heart_rate": {"avg": 60}, "exercise_time": 20, "active_energy": 100}
+                for offset in range(56)
+            ],
+        }
+        for metric, inputs, basis in (
+            ("recovery", [HRV, "resting_heart_rate"], "both"),
+            ("strain", ["exercise_time", "active_energy"], "exercise_minutes"),
+        ):
+            with self.subTest(metric=metric):
+                ctx.calls.clear()
+                result = self.longitudinal(ctx, "score_history", metric=metric, series=True)
+                self.assertEqual(result["status"], "ok", result)
+                self.assert_actions(ctx, "overview", "daily", "overview")
+                self.assertEqual(ctx.calls[1][2], {
+                    "action": "daily", "device": DEVICE_ID, "from": "2026-01-11", "to": "2026-03-07",
+                    "metrics": inputs,
+                })
+                self.assertEqual(result["data"]["series"], [
+                    {"date": (COMPLETED_DAY - timedelta(days=offset)).isoformat(), "value": 50, "basis": basis}
+                    for offset in reversed(range(28))
+                ])
+
+    def test_sleep_score_history_reads_only_required_warmup(self):
+        for settings, options, start, count, source, median in (
+            ({}, {}, "2026-01-04", 63, "automatic", 100),
+            ({"sleep_goal_hours": 8}, {}, "2026-02-01", 35, "profile", 77.7778),
+            ({"sleep_goal_hours": 8}, {"target_hours": 7.5}, "2026-02-01", 35, "explicit", 87.5),
+        ):
+            with self.subTest(source=source):
+                ctx = Conduit(device("sleep", "heart"))
+                ctx.settings.update(settings)
+                ctx.responses["sleep"] = {"unit": "min", "nights": [
+                    {"night_ending": (COMPLETED_DAY - timedelta(days=offset)).isoformat(), "asleep": 420}
+                    for offset in range(count)
+                ]}
+                result = self.longitudinal(ctx, "score_history", metric="sleep", series=True, **options)
+                self.assertEqual(result["status"], "ok", result)
+                self.assert_actions(ctx, "overview", "sleep", "overview")
+                self.assertEqual(ctx.calls[1][2], {
+                    "action": "sleep", "device": DEVICE_ID, "from": start, "to": "2026-03-07",
+                })
+                data = result["data"]
+                self.assertEqual(data["coverage"], {"n": 28, "expected": 28, "missing": 0})
+                self.assertEqual((data["target_source"], data["median"]), (source, median))
+                self.assertEqual(data["incomplete_debt_n"], 0)
+                self.assertEqual(data["series"], [
+                    {"date": (COMPLETED_DAY - timedelta(days=offset)).isoformat(),
+                     "value": median, "basis": "duration_only"}
+                    for offset in reversed(range(28))
+                ])
+
+    def test_changes_reads_one_raw_metric_and_returns_aggregates(self):
+        ctx = Conduit(device("activity", "heart"))
+        steps = [1000, 1200] * 14 + [2000] * 7 + [2400] * 7
+        ctx.responses["daily"] = {"units": {"steps": "count", "exercise_time": "min"}, "days": [
+            {"date": (COMPLETED_DAY - timedelta(days=41 - i)).isoformat(), "steps": value, "exercise_time": 20}
+            for i, value in enumerate(steps)
+        ]}
+        result = self.longitudinal(ctx, "changes", metric="steps")
+        self.assertEqual(result["status"], "ok", result)
+        self.assert_actions(ctx, "overview", "daily", "overview")
+        self.assertEqual(ctx.calls[1][2], {
+            "action": "daily", "device": DEVICE_ID, "from": "2026-01-25", "to": "2026-03-07", "metrics": ["steps"],
+        })
+        data = result["data"]
+        self.assertEqual((data["metric"], data["shift"], data["delta"]), ("steps", "above", 1300))
+        for field in ("series", "days", "exercise_time"):
+            self.assertNotIn(field, data)
+
+    def test_balance_limits_reads_to_one_activity_basis_and_device(self):
+        ctx = Conduit(device("activity", "heart", "workouts", "sleep"))
+        ctx.settings["observed_peak_hr_bpm"] = 180
+        workout_start = "2026-03-06T16:13:25-06:00"
+        ctx.responses = {
+            "daily": {"units": {HRV: "ms", "resting_heart_rate": "count/min", "exercise_time": "min"}},
+            "workouts": {"workouts": [{
+                "start": workout_start, "duration_min": 20, "avg_heart_rate": 125, "source": "private source",
+            }]},
+        }
+        for options, load in (({}, 20), ({"max_hr_bpm": 190}, 10), ({"use_profile_peak": True}, 10.8333)):
+            with self.subTest(options=options):
+                ctx.calls.clear()
+                ctx.responses["daily"]["days"] = [
+                    {"date": (COMPLETED_DAY - timedelta(days=offset)).isoformat(), HRV: {"avg": 42},
+                     "resting_heart_rate": {"avg": 60}, "exercise_time": 20}
+                    for offset in range(57 if options else 56)
+                ]
+                result = self.longitudinal(ctx, "balance", **options)
+                self.assertEqual(result["status"], "ok", result)
+                actions = ("overview", "daily", "workouts", "overview") if options else ("overview", "daily", "overview")
+                self.assert_actions(ctx, *actions)
+                daily = ctx.calls[1][2]
+                self.assertEqual((daily["device"], daily["from"], daily["to"]),
+                                 (DEVICE_ID, "2026-01-10" if options else "2026-01-11", "2026-03-07"))
+                self.assertCountEqual(daily["metrics"], [HRV, "resting_heart_rate"] + ([] if options else ["exercise_time"]))
+                self.assertNotIn(workout_start, json.dumps(result))
+                recent = result["data"]["comparison_7d_vs_prior_21d"]["recent_7d"]
+                self.assertEqual(recent["load"]["value"], load)
+                if options:
+                    self.assertEqual(ctx.calls[2][2], {
+                        "action": "workouts", "device": DEVICE_ID, "from": "2026-02-07", "to": "2026-03-06",
+                    })
+                    split = Conduit(device("heart"), device("workouts", id="workout-device"))
+                    split.settings.update(ctx.settings)
+                    denied = self.longitudinal(split, "balance", **options)
+                    self.assertEqual((denied["status"], denied.get("code"), denied["data"]),
+                                     ("unavailable", "no_health_access", None), denied)
+                    self.assert_actions(split, "overview")
+
+    def test_longitudinal_queries_require_a_completed_day_and_a_live_session(self):
+        for kind, options in (("score_history", {"metric": "recovery"}), ("changes", {"metric": "steps"}), ("balance", {})):
+            with self.subTest(kind=kind):
+                for end, sync in ((DAY, SYNC), (COMPLETED_DAY, "2026-03-07T12:00:00Z")):
+                    ctx = Conduit(device("heart", "activity", last_sync=sync))
+                    result = self.longitudinal(ctx, kind, day=end, **options)
+                    self.assertEqual((result["status"], result.get("code"), result["data"]),
+                                     ("unavailable", "incomplete_day", None), result)
+                    self.assert_actions(ctx, "overview")
+
+                ctx = Conduit(device("heart", "activity"))
+                ctx.child = True
+                result = self.longitudinal(ctx, kind, **options)
+                self.assertEqual(result.get("code"), "conduit_session_required", result)
+                self.assert_actions(ctx)
+
+    def test_longitudinal_queries_accept_stale_sync_at_the_completed_day_boundary(self):
+        end = date(2026, 3, 6)
+        synced = "2026-03-07T06:00:00Z"
+        for kind, options in (("score_history", {"metric": "recovery"}), ("changes", {"metric": "steps"}), ("balance", {})):
+            with self.subTest(kind=kind):
+                ctx = Conduit(device("heart", "activity", last_sync=synced))
+                ctx.responses["daily"] = {"units": {
+                    HRV: "ms", "resting_heart_rate": "count/min", "exercise_time": "min", "steps": "count",
+                }, "days": []}
+                result = self.longitudinal(ctx, kind, day=end, **options)
+                self.assertEqual(result["status"], "ok", result)
+                self.assertEqual(result["quality_flags"], ["stale_sync"])
+                self.assertFalse(result["range"]["partial"])
+                self.assert_actions(ctx, "overview", "daily", "overview")
+                self.assertEqual(ctx.calls[1][2]["to"], end.isoformat())
 
     def test_workouts_use_only_event_fields_and_propagate_truncation(self):
         ctx = Conduit(device("workouts"))

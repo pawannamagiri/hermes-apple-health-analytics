@@ -83,11 +83,16 @@ def overnight_windows(
 
 
 def _hrv_measurement(readings, elapsed):
-    # Comparing twice each midpoint offset with elapsed time avoids rounding halves.
+    # Readings store twice each midpoint offset so half and quarter checks stay exact.
     observed = len(readings)
     both_halves = bool(readings) and readings[0][0] < elapsed <= readings[-1][0]
-    value = median(value for _, value in readings) if observed >= 3 and both_halves else None
-    return value, observed, both_halves
+    if observed < 3 or not both_halves:
+        return None, observed, both_halves, False
+
+    # Doubling the stored span gives four times the actual midpoint span.
+    clustered = 2 * (readings[-1][0] - readings[0][0]) < elapsed
+    value = None if clustered else median(value for _, value in readings)
+    return value, observed, both_halves, clustered
 
 
 def _hourly_hrv(start, end, zone, hourly):
@@ -113,7 +118,7 @@ def _sample_hrv(start, end, samples):
         if sample_start < start or sample_end > end:
             continue
         if sample_start < previous_end:
-            return None, 0, False
+            return None, 0, False, False
         readings.append(((sample_start - start) + (sample_end - start), value))
         previous_end = sample_end
     return _hrv_measurement(readings, end - start)
@@ -149,7 +154,7 @@ def overnight(
 
     current_hr = current_hrv = None
     observed_hours = eligible_hours = observed_n = 0
-    both_halves = False
+    both_halves = clustered_readings = False
     prior_hr = []
     prior_hrv = []
     for wake_day, (start, end) in windows.items():
@@ -160,12 +165,12 @@ def overnight(
         except (OverflowError, ValueError):
             hr, coverage = None, {"observed_hours": 0, "eligible_hours": 0}
 
-        hrv, count, covered = None, 0, False
+        hrv, count, covered, clustered = None, 0, False, False
         if samples is not None:
-            hrv, count, covered = _sample_hrv(start, end, samples)
+            hrv, count, covered, clustered = _sample_hrv(start, end, samples)
         elif hrv_hourly is not None:
             try:
-                hrv, count, covered = _hourly_hrv(start, end, zone, hrv_hourly)
+                hrv, count, covered, clustered = _hourly_hrv(start, end, zone, hrv_hourly)
             except (OverflowError, ValueError):
                 pass
 
@@ -173,7 +178,7 @@ def overnight(
             current_hr, current_hrv = hr, hrv
             observed_hours = coverage["observed_hours"]
             eligible_hours = coverage["eligible_hours"]
-            observed_n, both_halves = count, covered
+            observed_n, both_halves, clustered_readings = count, covered, clustered
         else:
             if hr is not None:
                 prior_hr.append(hr)
@@ -199,5 +204,6 @@ def overnight(
             "observed_n": observed_n,
             "both_halves": both_halves,
             **_comparison(current_hrv, prior_hrv),
+            **({"reason": "clustered_readings"} if clustered_readings else {}),
         },
     })
